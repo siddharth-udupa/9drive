@@ -72,8 +72,10 @@ export async function readDriveUpload(drive: drive_v3.Drive, fileId: string) {
 
 export async function readDriveUploadDetails(drive: drive_v3.Drive, fileId: string) {
   const result = await googleUploadRequest(() => drive.files.get({ fileId, fields: objectFields }, googleRequestOptions), 'object')
-  const etag = result?.headers.etag
-  return result ? { file: result.data, etag: typeof etag === 'string' ? etag : null } : null
+  if (!result) return null
+  const headers = result.headers as Headers | Record<string, string | string[] | undefined>
+  const etag = typeof headers.get === 'function' ? headers.get('etag') : (headers as Record<string, string | string[] | undefined>).etag
+  return { file: result.data, etag: typeof etag === 'string' ? etag : null }
 }
 
 export function readDriveSessionUri(session: UploadSession) {

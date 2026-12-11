@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { UploadSession } from '@prisma/client'
+import type { drive_v3 } from 'googleapis'
 import { googleOffset, googleUploadUri, relayRange, UploadError } from '../src/modules/uploads/browser-upload.protocol.js'
 
 const uri = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=example'
@@ -36,7 +37,7 @@ test('opens an upload for a pinned Google object and distinguishes a finished pr
   process.env.JWT_ACCESS_SECRET = 'unused-browser-upload-test-jwt-key'
   process.env.TOKEN_ENCRYPTION_KEY = 'unused-browser-upload-encryption-key'
   const { encryptText } = await import('../src/utils/crypto.js')
-  const { matchesDriveUpload, openDriveSession, probeDriveSession } = await import('../src/modules/uploads/browser-google.service.js')
+  const { matchesDriveUpload, openDriveSession, probeDriveSession, readDriveUploadDetails } = await import('../src/modules/uploads/browser-google.service.js')
   const session = {
     id: 'session-id', fileName: 'example.bin', mimeType: 'application/octet-stream', sizeBytes: 1024n,
     expectedProviderFileId: 'drive-file-id', providerParentId: 'drive-parent', googleSessionUriEncrypted: encryptText(uri),
@@ -75,4 +76,9 @@ test('opens an upload for a pinned Google object and distinguishes a finished pr
   assert.ok(!matchesDriveUpload(session, { ...file, size: '1023' }))
   assert.ok(!matchesDriveUpload(session, { ...file, appProperties: {} }))
   assert.ok(!matchesDriveUpload(session, { ...file, trashed: true }))
+
+  for (const headers of [new Headers({ ETag: '"version"' }), { etag: '"version"' }]) {
+    const drive = { files: { get: async () => ({ data: file, headers }) } } as unknown as drive_v3.Drive
+    assert.deepEqual(await readDriveUploadDetails(drive, file.id), { file, etag: '"version"' })
+  }
 })

@@ -1,22 +1,72 @@
 import Busboy from 'busboy'
 import type { NextFunction, Response } from 'express'
 import { Router } from 'express'
-import { Readable } from 'stream'
+import { Readable } from 'node:stream'
+import { MIMEType } from 'node:util'
 import { z } from 'zod'
-import { google } from 'googleapis'
 import { env } from '../../config/env.js'
 import { prisma } from '../../config/prisma.js'
 import { requireAuth, type AuthRequest } from '../../middleware/auth.middleware.js'
 import { ensureGoogleAppFolder, getAuthedGoogleClient, syncGoogleQuota } from '../google/google.service.js'
 import { buildS3ObjectKey, getS3ConfigForAccount, syncS3Quota, uploadS3Object } from '../s3/s3.service.js'
 import { createAuditLog } from '../../utils/audit.js'
-import { selectAccount } from './upload-routing.service.js'
+import { lockUploadRouting, selectAccount } from './upload-routing.service.js'
 import { browserUploadRouter } from './browser-upload.routes.js'
+import { googleUploadUri, UploadError } from './browser-upload.protocol.js'
 
 export const uploadRouter = Router()
 uploadRouter.use('/browser', browserUploadRouter)
 
-type UploadMeta = { fieldName: string; fileName: string; mimeType: string; sizeBytes: bigint; folderId?: string }
+const uploadSizeSchema = z.union([z.string().regex(/^\d{1,16}$/), z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)]).transform((size) => BigInt(size))
+const mimeTypeSchema = z.string().max(191).transform((value, ctx) => {
+  try {
+    return new MIMEType(value || 'application/octet-stream').essence
+  } catch {
+    ctx.addIssue({ code: 'custom', message: 'Invalid file MIME type.' })
+    return z.NEVER
+  }
+})
+const filesMetaSchema = z.array(z.object({
+  fieldName: z.string().min(1).max(100),
+  fileName: z.string().min(1).max(255),
+  mimeType: mimeTypeSchema,
+  sizeBytes: uploadSizeSchema,
+  folderId: z.string().nullish(),
+})).min(1).max(25).refine((items) => new Set(items.map((item) => item.fieldName)).size === items.length)
+
+async function* checkedUploadBody(file: Readable & { truncated?: boolean }, expected: bigint) {
+  let count = 0n
+  let lastChunk: Buffer | undefined
+  const mismatch = () => new UploadError(400, 'UPLOAD_SIZE_MISMATCH', 'File size does not match its upload metadata.')
+  for await (const chunk of file as AsyncIterable<Buffer>) {
+    count += BigInt(chunk.length)
+    if (count > expected) throw mismatch()
+    // Hold the last chunk until EOF so storage cannot accept a truncated or oversized file.
+    if (count === expected) lastChunk = chunk
+    else yield chunk
+  }
+  if (file.truncated || count !== expected) throw mismatch()
+  if (lastChunk) yield lastChunk
+}
+
+async function openGoogleUpload(account: Parameters<typeof getAuthedGoogleClient>[0], fileName: string, mimeType: string, size: bigint, parent: string, signal?: AbortSignal) {
+  const auth = await getAuthedGoogleClient(account)
+  const { token } = await auth.getAccessToken()
+  if (!token) throw new Error('Google Drive authorization failed.')
+  const response = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable', {
+    method: 'POST',
+    redirect: 'error',
+    headers: {
+      Authorization: `Bearer ${token}`, 'Content-Type': 'application/json',
+      'X-Upload-Content-Type': mimeType, 'X-Upload-Content-Length': size.toString(),
+    },
+    body: JSON.stringify({ name: fileName, mimeType, parents: [parent] }),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000),
+  })
+  await response.body?.cancel()
+  if (!response.ok) throw new Error('Google Drive could not start the upload.')
+  return { token, url: googleUploadUri(response.headers.get('Location')) }
+}
 
 function logUpload(message: string, metadata?: Record<string, unknown>) {
   console.info('[upload]', message, metadata ?? '')
@@ -35,184 +85,144 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
     const contentType = req.headers['content-type']
     if (!contentType?.includes('multipart/form-data')) return res.status(400).json({ code: 'UPLOAD_INVALID_CONTENT_TYPE', message: 'multipart/form-data required.' })
 
-    const busboy = Busboy({ headers: req.headers, limits: { files: 25, fileSize: env.MAX_UPLOAD_BYTES } })
+    let busboy: ReturnType<typeof Busboy>
+    try {
+      busboy = Busboy({ headers: req.headers, limits: { files: 25, fields: 5, fieldSize: 128 * 1024, fileSize: env.MAX_UPLOAD_BYTES + 1 } })
+    } catch {
+      return res.status(400).json({ code: 'UPLOAD_INVALID_MULTIPART', message: 'The multipart body could not be read.' })
+    }
     const fields: { sizeBytes?: bigint; fileName?: string; mimeType?: string; folderId?: string } = {}
-    let batchMeta: UploadMeta[] | null = null
+    let batchMeta: z.infer<typeof filesMetaSchema> | undefined
     let responded = false
     let fileSeen = false
+    const seenFields = new Set<string>()
     const reservedBytesByAccount = new Map<string, bigint>()
     const completed: Array<Record<string, unknown>> = []
     const failed: Array<{ fileName: string; code: string; message: string }> = []
     const pendingUploads: Array<Promise<void>> = []
+    const controller = new AbortController()
+    res.once('close', () => {
+      if (!res.writableFinished) controller.abort()
+    })
 
-    const fail = async (status: number, code: string, message: string) => {
+    const fail = (status: number, code: string, message: string) => {
       if (responded) return
       responded = true
+      controller.abort()
       req.unpipe(busboy)
+      busboy.destroy()
       req.resume()
       return res.status(status).json({ code, message })
     }
 
-    const parseBatchMeta = (value: string) => JSON.parse(value).map((item: { fieldName: string; fileName: string; mimeType: string; sizeBytes: string | number; folderId?: string }) => ({
-      fieldName: item.fieldName,
-      fileName: item.fileName,
-      mimeType: item.mimeType,
-      sizeBytes: BigInt(item.sizeBytes),
-      folderId: item.folderId,
-    })) as UploadMeta[]
-
-    const metaForFile = (fieldName: string, info: { filename: string; mimeType: string }) => {
-      if (batchMeta) return batchMeta.find((item) => item.fieldName === fieldName)
-      const sizeBytes = fields.sizeBytes
-      if (!sizeBytes) return null
-      return { fieldName, sizeBytes, fileName: fields.fileName || info.filename, mimeType: fields.mimeType || info.mimeType || 'application/octet-stream', folderId: fields.folderId }
-    }
-
-    const uploadOne = async (fieldName: string, fileStream: NodeJS.ReadableStream, info: { filename: string; mimeType: string }) => {
-      const meta = metaForFile(fieldName, info)
-      const fileName = meta?.fileName || info.filename
+    const uploadOne = async (fieldName: string, fileStream: Readable, info: { filename: string; mimeType: string }) => {
+      const userId = req.user!.id
+      const meta = batchMeta ? batchMeta.find((item) => item.fieldName === fieldName) : fields
+      const fileName = meta?.fileName || info.filename || 'file'
+      let sessionId: string | undefined
+      let body: Readable | undefined
+      let sizeError: unknown
       try {
-        fileStream.on('limit', () => logUpload('file stream size limit reached', { fileName }))
-        if (!meta?.sizeBytes || meta.sizeBytes <= 0n) {
-          fileStream.resume()
-          failed.push({ fileName, code: 'UPLOAD_SIZE_REQUIRED', message: 'sizeBytes field must be sent before file field.' })
-          return
-        }
-        if (meta.sizeBytes > BigInt(env.MAX_UPLOAD_BYTES)) {
-          fileStream.resume()
-          failed.push({ fileName, code: 'UPLOAD_TOO_LARGE', message: 'File exceeds max upload size.' })
-          return
-        }
+        if (seenFields.has(fieldName)) throw new UploadError(400, 'UPLOAD_INVALID_METADATA', 'Each file field must have a unique name.')
+        seenFields.add(fieldName)
+        const sizeBytes = meta?.sizeBytes
+        if (!sizeBytes || sizeBytes < 1n) throw new UploadError(400, 'UPLOAD_SIZE_REQUIRED', 'Send sizeBytes before the file field.')
+        if (sizeBytes > BigInt(env.MAX_UPLOAD_BYTES)) throw new UploadError(413, 'UPLOAD_TOO_LARGE', 'File exceeds max upload size.')
+        const parsedType = mimeTypeSchema.safeParse(meta?.mimeType ?? info.mimeType)
+        const mimeType = parsedType.success ? parsedType.data : 'application/octet-stream'
+        const folderId = meta?.folderId || null
+        const folder = folderId ? await prisma.folder.findFirstOrThrow({ where: { id: folderId, userId, deletedAt: null } }) : null
+        const account = await selectAccount(userId, sizeBytes, reservedBytesByAccount, folder?.connectedAccountId)
+        if (!account) throw new UploadError(400, 'NO_ACCOUNT_WITH_ENOUGH_SPACE', 'No connected storage account has enough space for this upload.')
 
-        const folderId = meta.folderId || null
-        let targetAccountId: string | undefined = undefined
-        if (folderId) {
-          const folderRecord = await prisma.folder.findFirstOrThrow({ where: { id: folderId, userId: req.user!.id, deletedAt: null } })
-          if (folderRecord.connectedAccountId) {
-            targetAccountId = folderRecord.connectedAccountId
-          }
-        }
-
-        const account = await selectAccount(req.user!.id, meta.sizeBytes, reservedBytesByAccount, targetAccountId)
-        if (!account) {
-          fileStream.resume()
-          failed.push({ fileName, code: 'NO_ACCOUNT_WITH_ENOUGH_SPACE', message: 'No connected storage account has enough space for this upload.' })
-          return
-        }
-
-        const session = await prisma.uploadSession.create({ data: { userId: req.user!.id, targetConnectedAccountId: account.id, folderId, fileName, mimeType: meta.mimeType, sizeBytes: meta.sizeBytes, status: 'uploading' } })
-        logUpload('file upload started', { sessionId: session.id, accountId: account.id, fileName, sizeBytes: meta.sizeBytes.toString() })
-        const chunks: Buffer[] = []
-        fileStream.on('data', (chunk: Buffer) => {
-          chunks.push(chunk)
-        })
-        await new Promise<void>((resolve, reject) => {
-          fileStream.on('end', resolve)
-          fileStream.on('error', reject)
-        })
-        const fileBuffer = Buffer.concat(chunks)
-        const streamedBytes = BigInt(fileBuffer.length)
-
-        let providerFileId = ''
-        let s3FileId: string | null = null
+        const session = await prisma.uploadSession.create({ data: { userId, targetConnectedAccountId: account.id, folderId, fileName, mimeType, sizeBytes, status: 'uploading' } })
+        sessionId = session.id
+        body = Readable.from(checkedUploadBody(fileStream, sizeBytes), { objectMode: false })
+        body.on('error', (error) => { sizeError = error })
+        let providerFileId: string
         let uploadedName = fileName
-        let uploadedMimeType = meta.mimeType
+        let uploadedMimeType = mimeType
         if (account.provider === 's3') {
-          const config = await getS3ConfigForAccount(account.id, req.user!.id)
-          const provisionalFile = await prisma.file.create({
-            data: { userId: req.user!.id, connectedAccountId: account.id, folderId, provider: 's3', providerFileId: 'pending', name: fileName, mimeType: meta.mimeType, sizeBytes: meta.sizeBytes, status: 'uploading' },
-          })
-          s3FileId = provisionalFile.id
-          providerFileId = buildS3ObjectKey(config, req.user!.id, provisionalFile.id, fileName)
-          await uploadS3Object(config, providerFileId, Readable.from(fileBuffer), meta.mimeType)
-          await prisma.file.update({ where: { id: provisionalFile.id }, data: { providerFileId, status: 'active' } })
-          completed.push({ ...provisionalFile, providerFileId, status: 'active', sizeBytes: provisionalFile.sizeBytes.toString() })
-          logUpload('s3 upload completed', { sessionId: session.id, accountId: account.id, fileName })
+          const config = await getS3ConfigForAccount(account.id, userId)
+          providerFileId = buildS3ObjectKey(config, userId, session.id, fileName)
+          await uploadS3Object(config, providerFileId, body, mimeType, { contentLength: Number(sizeBytes), abortController: controller })
         } else {
-          const auth = await getAuthedGoogleClient(account)
-          const drive = google.drive({ version: 'v3', auth })
-          const appFolderId = await ensureGoogleAppFolder(account)
-          let targetParentId = appFolderId
-          if (folderId) {
-            const folderRecord = await prisma.folder.findFirst({ where: { id: folderId, userId: req.user!.id } })
-            if (folderRecord?.providerFolderId) {
-              targetParentId = folderRecord.providerFolderId
-            }
+          const parent = folder?.providerFolderId ?? await ensureGoogleAppFolder(account)
+          const { token, url } = await openGoogleUpload(account, fileName, mimeType, sizeBytes, parent, controller.signal)
+          const request: RequestInit & { duplex: 'half' } = {
+            method: 'PUT', duplex: 'half', redirect: 'error', body: body as unknown as BodyInit, signal: controller.signal,
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': mimeType, 'Content-Length': sizeBytes.toString(), 'Content-Range': `bytes 0-${sizeBytes - 1n}/${sizeBytes}` },
           }
-          const uploaded = await drive.files.create({
-            requestBody: { name: fileName, parents: [targetParentId] },
-            media: { mimeType: meta.mimeType, body: Readable.from(fileBuffer) },
-            fields: 'id,name,mimeType,size',
-          })
-          providerFileId = uploaded.data.id ?? ''
-          uploadedName = uploaded.data.name ?? fileName
-          uploadedMimeType = uploaded.data.mimeType ?? meta.mimeType
-          logUpload('google upload completed', { sessionId: session.id, accountId: account.id, fileName })
-
-          // Make the file public (anyone with link can edit/download)
-          try {
-            await drive.permissions.create({
-              fileId: providerFileId,
-              requestBody: {
-                role: 'writer',
-                type: 'anyone'
-              }
-            })
-            logUpload('google file permissions set to public writer', { sessionId: session.id, providerFileId })
-          } catch (err: any) {
-            console.error('Failed to make Google Drive file public:', err.message || err)
+          const response = await fetch(url, request)
+          if (!response.ok) {
+            await response.body?.cancel()
+            throw new Error('Google Drive could not finish the upload.')
           }
+          const file = await response.json() as { id?: string; name?: string; mimeType?: string }
+          if (!file.id) throw new Error('Google Drive did not return the uploaded file ID.')
+          providerFileId = file.id
+          uploadedName = file.name ?? fileName
+          uploadedMimeType = file.mimeType ?? mimeType
         }
 
-        if (streamedBytes !== meta.sizeBytes) {
-          if (s3FileId) await prisma.file.update({ where: { id: s3FileId }, data: { status: 'deleted', deletedAt: new Date() } }).catch(() => undefined)
-          await prisma.uploadSession.update({ where: { id: session.id }, data: { status: 'failed', errorMessage: 'Streamed byte count did not match declared size.' } })
-          failed.push({ fileName, code: 'UPLOAD_SIZE_MISMATCH', message: 'Streamed byte count did not match declared size.' })
-          return
-        }
-
-        const file = account.provider === 's3' ? null : await prisma.file.create({ data: { userId: req.user!.id, connectedAccountId: account.id, folderId, provider: 'google_drive', providerFileId, name: uploadedName, mimeType: uploadedMimeType, sizeBytes: meta.sizeBytes } })
-        if (file) {
-          logUpload('database file created', { sessionId: session.id, fileId: file.id, accountId: account.id })
-          completed.push({ ...file, sizeBytes: file.sizeBytes.toString() })
-        }
-        await prisma.uploadSession.update({ where: { id: session.id }, data: { status: 'completed', completedAt: new Date() } })
+        const file = await prisma.$transaction(async (db) => {
+          await lockUploadRouting(db, userId)
+          const destination = folderId ? await db.folder.findFirst({ where: { id: folderId, userId, deletedAt: null }, select: { id: true } }) : null
+          const file = await db.file.create({ data: { userId, connectedAccountId: account.id, folderId: destination?.id ?? null, provider: account.provider, providerFileId, name: uploadedName, mimeType: uploadedMimeType, sizeBytes } })
+          await db.uploadSession.update({ where: { id: session.id }, data: { status: 'completed', completedAt: new Date() } })
+          return file
+        })
+        completed.push({ ...file, sizeBytes: file.sizeBytes.toString() })
         if (account.provider === 's3') syncS3Quota(account.id).catch(() => undefined)
         else syncQuotaInBackground(account.id, session.id)
       } catch (error) {
+        const cause = sizeError ?? error
+        const code = cause instanceof UploadError ? cause.code : 'UPLOAD_FAILED'
+        const message = cause instanceof UploadError ? cause.message : 'Storage could not complete this upload.'
+        if (sessionId) await prisma.uploadSession.update({ where: { id: sessionId }, data: { status: 'failed', errorMessage: message } }).catch(() => undefined)
+        failed.push({ fileName, code, message })
+      } finally {
+        body?.destroy()
         fileStream.resume()
-        logUpload('file upload failed', { fileName, message: error instanceof Error ? error.message : 'Upload failed' })
-        failed.push({ fileName, code: 'UPLOAD_FAILED', message: error instanceof Error ? error.message : 'Upload failed' })
       }
     }
 
-    busboy.on('field', (name, value) => {
-      if (name === 'sizeBytes') fields.sizeBytes = BigInt(value)
-      if (name === 'fileName') fields.fileName = value
-      if (name === 'mimeType') fields.mimeType = value
-      if (name === 'folderId') fields.folderId = value
-      if (name === 'filesMeta') batchMeta = parseBatchMeta(value)
+    busboy.on('field', (name, value, info) => {
+      if (fileSeen || responded) return
+      try {
+        if (info.valueTruncated) throw new Error('Field too long')
+        if (name === 'sizeBytes') fields.sizeBytes = uploadSizeSchema.parse(value)
+        if (name === 'fileName') fields.fileName = z.string().min(1).max(255).parse(value)
+        if (name === 'mimeType') fields.mimeType = mimeTypeSchema.parse(value)
+        if (name === 'folderId') fields.folderId = value
+        if (name === 'filesMeta') batchMeta = filesMetaSchema.parse(JSON.parse(value))
+      } catch {
+        // Busboy emits fields synchronously while parsing its current input.
+        queueMicrotask(() => fail(400, 'UPLOAD_INVALID_METADATA', 'Upload metadata is invalid.'))
+        controller.abort()
+      }
     })
 
     busboy.on('file', (name, fileStream, info) => {
+      fileStream.on('error', () => controller.abort())
+      if (responded || controller.signal.aborted) return fileStream.resume()
       fileSeen = true
       pendingUploads.push(uploadOne(name, fileStream, info))
     })
 
-    busboy.on('error', (error) => {
-      logUpload('multipart parser failed', { message: error instanceof Error ? error.message : 'Unknown error' })
-      if (!responded) {
-        responded = true
-        next(error)
+    busboy.on('error', () => fail(400, 'UPLOAD_INVALID_MULTIPART', 'The multipart body could not be read.'))
+    req.once('close', () => {
+      if (!req.complete) {
+        controller.abort()
+        busboy.destroy()
       }
     })
 
     busboy.on('finish', () => {
       if (!responded && !fileSeen) return fail(400, 'UPLOAD_FILE_REQUIRED', 'file field required.')
       Promise.all(pendingUploads).then(() => {
-        if (responded) return
+        if (responded || res.destroyed) return
         responded = true
-        logUpload('response sent', { completed: completed.length, failed: failed.length })
         if (completed.length === 0) return res.status(400).json({ code: failed[0]?.code ?? 'UPLOAD_FAILED', message: failed[0]?.message ?? 'Upload failed', failed })
         if (!batchMeta && completed.length === 1 && failed.length === 0) return res.status(201).json({ file: completed[0] })
         return res.status(201).json({ files: completed, failed })
@@ -234,13 +244,13 @@ uploadRouter.post('/resumable/init', requireAuth, async (req: AuthRequest, res, 
   try {
     const body = z.object({
       fileName: z.string().min(1),
-      mimeType: z.string().min(1),
-      sizeBytes: z.string(),
+      mimeType: mimeTypeSchema,
+      sizeBytes: uploadSizeSchema,
       folderId: z.string().nullable().optional(),
       targetAccountId: z.string().nullable().optional()
     }).parse(req.body)
 
-    const sizeBytes = BigInt(body.sizeBytes)
+    const sizeBytes = body.sizeBytes
     if (sizeBytes <= 0n) return res.status(400).json({ code: 'UPLOAD_SIZE_REQUIRED', message: 'Valid sizeBytes required.' })
     if (sizeBytes > BigInt(env.MAX_UPLOAD_BYTES)) return res.status(400).json({ code: 'UPLOAD_TOO_LARGE', message: 'File exceeds max upload size.' })
 
@@ -271,40 +281,9 @@ uploadRouter.post('/resumable/init', requireAuth, async (req: AuthRequest, res, 
       return res.status(201).json({ sessionId: session.id, provider: account.provider, offset: 0 })
     }
 
-    const auth = await getAuthedGoogleClient(account)
-    const appFolderId = await ensureGoogleAppFolder(account)
-    let targetParentId = appFolderId
-    if (folderId) {
-      const folderRecord = await prisma.folder.findFirst({ where: { id: folderId, userId: req.user!.id } })
-      if (folderRecord?.providerFolderId) {
-        targetParentId = folderRecord.providerFolderId
-      }
-    }
-
-    // Initiate Google Drive Resumable Session
-    const headers = new Headers()
-    const token = await auth.getAccessToken()
-    headers.set('Authorization', `Bearer ${token.token}`)
-    headers.set('Content-Type', 'application/json')
-    headers.set('X-Upload-Content-Type', body.mimeType)
-    headers.set('X-Upload-Content-Length', sizeBytes.toString())
-
-    const initRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        name: body.fileName,
-        parents: [targetParentId]
-      })
-    })
-
-    if (!initRes.ok) {
-      const errText = await initRes.text()
-      throw new Error(`Google API Init Error: ${errText}`)
-    }
-
-    const sessionUri = initRes.headers.get('location')
-    if (!sessionUri) throw new Error('Google API did not return Location header.')
+    const folder = folderId ? await prisma.folder.findFirst({ where: { id: folderId, userId: req.user!.id, deletedAt: null } }) : null
+    const targetParentId = folder?.providerFolderId ?? await ensureGoogleAppFolder(account)
+    const { url: sessionUri } = await openGoogleUpload(account, body.fileName, body.mimeType, sizeBytes, targetParentId)
 
     const session = await prisma.uploadSession.create({
       data: {
@@ -351,7 +330,8 @@ uploadRouter.get('/resumable/status/:id', requireAuth, async (req: AuthRequest, 
     queryHeaders.set('Authorization', `Bearer ${token.token}`)
     queryHeaders.set('Content-Range', `bytes */${session.sizeBytes}`)
 
-    const queryRes = await fetch(session.googleSessionUri, {
+    const queryRes = await fetch(googleUploadUri(session.googleSessionUri), {
+      redirect: 'manual',
       method: 'PUT',
       headers: queryHeaders
     })
@@ -387,12 +367,16 @@ uploadRouter.put('/resumable/chunk/:id', requireAuth, async (req: AuthRequest, r
     }
 
     // Parse Content-Range, e.g. bytes 0-5242879/10485760
-    const match = rangeHeader.match(/bytes\s+(\d+)-(\d+)\/(\d+)/)
+    const match = rangeHeader.match(/^bytes (\d{1,16})-(\d{1,16})\/(\d{1,16})$/)
     if (!match) return res.status(400).json({ code: 'INVALID_CONTENT_RANGE', message: 'Invalid Content-Range format.' })
 
     const startByte = BigInt(match[1])
     const endByte = BigInt(match[2])
     const totalBytes = BigInt(match[3])
+    const length = req.get('Content-Length')
+    if (totalBytes !== session.sizeBytes || endByte < startByte || endByte >= totalBytes || (length !== undefined && length !== (endByte - startByte + 1n).toString())) {
+      return res.status(400).json({ code: 'INVALID_CONTENT_RANGE', message: 'The chunk range and length must match the upload session.' })
+    }
 
     if (!session.googleSessionUri || !session.targetConnectedAccountId) {
       return res.status(400).json({ code: 'UNSUPPORTED_PROVIDER', message: 'Only Google Drive resumable uploads supported.' })
@@ -402,7 +386,6 @@ uploadRouter.put('/resumable/chunk/:id', requireAuth, async (req: AuthRequest, r
       where: { id: session.targetConnectedAccountId, userId: req.user!.id }
     })
     const auth = await getAuthedGoogleClient(account)
-    const drive = google.drive({ version: 'v3', auth })
     const token = await auth.getAccessToken()
 
     // Stream chunk body from client to Google Drive resumable URI
@@ -411,7 +394,8 @@ uploadRouter.put('/resumable/chunk/:id', requireAuth, async (req: AuthRequest, r
     putHeaders.set('Content-Range', rangeHeader)
     putHeaders.set('Content-Length', (endByte - startByte + 1n).toString())
 
-    const putRes = await fetch(session.googleSessionUri, {
+    const putRes = await fetch(googleUploadUri(session.googleSessionUri), {
+      redirect: 'manual',
       method: 'PUT',
       headers: putHeaders,
       body: req as any,
@@ -425,19 +409,6 @@ uploadRouter.put('/resumable/chunk/:id', requireAuth, async (req: AuthRequest, r
     if (putRes.ok) {
       // Completed! Parse metadata
       const fileMeta = await putRes.json() as { id: string; name: string; mimeType: string }
-
-      // Make the file public (anyone with link can edit/download)
-      try {
-        await drive.permissions.create({
-          fileId: fileMeta.id,
-          requestBody: {
-            role: 'writer',
-            type: 'anyone'
-          }
-        })
-      } catch (err: any) {
-        console.error('Failed to make Google Drive resumable file public:', err.message || err)
-      }
 
       let existingFile = await prisma.file.findFirst({
         where: { providerFileId: fileMeta.id, userId: req.user!.id }

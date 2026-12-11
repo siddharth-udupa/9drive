@@ -11,6 +11,7 @@ export function createOAuthClient(config: ProviderConfig) {
 }
 
 export async function getAuthedGoogleClient(account: ConnectedAccount) {
+  if (account.status !== 'connected') throw new Error('Reconnect this Google Drive account in Settings.')
   if (!account.accessTokenEncrypted || !account.refreshTokenEncrypted || !account.tokenExpiresAt) throw new Error('Google account tokens are missing.')
   if (!account.providerConfigId) throw new Error('Google provider config is missing.')
   const config = await prisma.providerConfig.findUniqueOrThrow({ where: { id: account.providerConfigId } })

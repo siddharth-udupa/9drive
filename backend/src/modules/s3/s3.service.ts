@@ -3,22 +3,47 @@ import { Upload } from '@aws-sdk/lib-storage'
 import type { ConnectedAccount, File, S3StorageConfig } from '@prisma/client'
 import type { Response } from 'express'
 import type { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { z } from 'zod'
+import { env } from '../../config/env.js'
 import { prisma } from '../../config/prisma.js'
 import { decryptText } from '../../utils/crypto.js'
+import { setFileResponseHeaders } from '../files/file-response.js'
 
 type S3Config = S3StorageConfig
 type FileWithAccount = File & { connectedAccount: ConnectedAccount }
 type StreamOptions = { disposition?: 'inline' | 'attachment' }
 
-function contentDisposition(type: 'inline' | 'attachment', fileName: string) {
-  return `${type}; filename="${fileName.replaceAll('"', '')}"`
+const s3AddressSchema = z.object({
+  bucket: z.string().regex(/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/).refine((bucket) => !bucket.includes('..'), 'Enter a valid S3 bucket name.'),
+  region: z.string().max(63).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, 'Enter a valid S3 region.'),
+  endpoint: z.string().nullable().optional(),
+})
+
+function normalizeS3Endpoint(value: string) {
+  try {
+    const url = new URL(value)
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null
+    return url.href.replace(/\/$/, '')
+  } catch {
+    return null
+  }
+}
+
+const allowedEndpoints = new Set(env.S3_ALLOWED_ENDPOINTS.split(',').map((value) => normalizeS3Endpoint(value.trim())).filter(Boolean))
+
+export function validateS3Address(address: z.input<typeof s3AddressSchema>) {
+  const { endpoint } = s3AddressSchema.parse(address)
+  if (!endpoint) return undefined
+  return z.string().refine((url) => allowedEndpoints.has(url), 'This S3 endpoint must be approved by the 9Drive operator.').parse(normalizeS3Endpoint(endpoint) ?? '')
 }
 
 export function createS3Client(config: S3Config) {
+  const endpoint = validateS3Address(config)
   return new S3Client({
     region: config.region,
-    endpoint: config.endpoint ?? undefined,
-    forcePathStyle: config.forcePathStyle || Boolean(config.endpoint),
+    endpoint,
+    forcePathStyle: config.forcePathStyle || Boolean(endpoint),
     credentials: {
       accessKeyId: decryptText(config.accessKeyIdEncrypted),
       secretAccessKey: decryptText(config.secretAccessKeyEncrypted),
@@ -27,7 +52,7 @@ export function createS3Client(config: S3Config) {
 }
 
 export async function getS3ConfigForAccount(accountId: string, userId?: string) {
-  return prisma.s3StorageConfig.findFirstOrThrow({ where: { connectedAccountId: accountId, status: 'active', ...(userId ? { userId } : {}) } })
+  return prisma.s3StorageConfig.findFirstOrThrow({ where: { connectedAccountId: accountId, status: 'active', connectedAccount: { status: 'connected' }, ...(userId ? { userId } : {}) } })
 }
 
 export async function testS3Connection(config: S3Config) {
@@ -45,18 +70,22 @@ export function buildS3ObjectKey(config: Pick<S3Config, 'prefix'>, userId: strin
 
 export async function uploadS3Object(config: S3Config, key: string, body: NodeJS.ReadableStream, mimeType: string, options?: {
   contentLength: number
-  metadata: Record<string, string>
+  metadata?: Record<string, string>
   abortController: AbortController
 }) {
   const client = createS3Client(config)
-  await new Upload({
-    client,
-    abortController: options?.abortController,
-    params: {
-      Bucket: config.bucket, Key: key, Body: body as Readable, ContentType: mimeType,
-      ContentLength: options?.contentLength, Metadata: options?.metadata,
-    },
-  }).done()
+  try {
+    await new Upload({
+      client,
+      abortController: options?.abortController,
+      params: {
+        Bucket: config.bucket, Key: key, Body: body as Readable, ContentType: mimeType,
+        ContentLength: options?.contentLength, Metadata: options?.metadata,
+      },
+    }).done()
+  } finally {
+    client.destroy()
+  }
 }
 
 export async function deleteS3Object(file: FileWithAccount) {
@@ -97,16 +126,18 @@ export async function syncS3Quota(accountId: string) {
 export async function streamS3File(file: FileWithAccount, range: string | undefined, res: Response, options: StreamOptions = {}) {
   const config = await getS3ConfigForAccount(file.connectedAccountId)
   const client = createS3Client(config)
-  const response = await client.send(new GetObjectCommand({ Bucket: config.bucket, Key: file.providerFileId, Range: range }))
+  try {
+    const response = await client.send(new GetObjectCommand({ Bucket: config.bucket, Key: file.providerFileId, Range: range }))
+    res.status(response.ContentRange ? 206 : 200)
+    setFileResponseHeaders(res, response.ContentType ?? file.mimeType, file.name, options.disposition)
+    res.setHeader('Accept-Ranges', 'bytes')
+    if (response.ContentLength !== undefined) res.setHeader('Content-Length', response.ContentLength.toString())
+    if (response.ContentRange) res.setHeader('Content-Range', response.ContentRange)
 
-  res.status(response.ContentRange ? 206 : 200)
-  res.setHeader('Content-Type', response.ContentType ?? file.mimeType)
-  res.setHeader('Accept-Ranges', 'bytes')
-  if (options.disposition) res.setHeader('Content-Disposition', contentDisposition(options.disposition, file.name))
-  if (response.ContentLength !== undefined) res.setHeader('Content-Length', response.ContentLength.toString())
-  if (response.ContentRange) res.setHeader('Content-Range', response.ContentRange)
-
-  const body = response.Body as Readable | undefined
-  if (!body) return res.end()
-  return body.pipe(res)
+    const body = response.Body as Readable | undefined
+    if (!body) return res.end()
+    await pipeline(body, res)
+  } finally {
+    client.destroy()
+  }
 }

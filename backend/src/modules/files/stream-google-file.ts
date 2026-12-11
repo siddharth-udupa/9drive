@@ -1,6 +1,8 @@
 import type { Response } from 'express'
 import type { ConnectedAccount, File } from '@prisma/client'
+import { pipeline } from 'node:stream/promises'
 import { getAuthedGoogleClient } from '../google/google.service.js'
+import { setFileResponseHeaders } from './file-response.js'
 
 type FileWithAccount = File & { connectedAccount: ConnectedAccount }
 type StreamOptions = { disposition?: 'inline' | 'attachment' }
@@ -15,10 +17,6 @@ export const googleDownloadExportMimeTypes: Record<string, { mimeType: string; e
 const googlePreviewExportMimeTypes: Record<string, { mimeType: string; extension: string }> = {
   ...googleDownloadExportMimeTypes,
   'application/vnd.google-apps.spreadsheet': { mimeType: 'application/pdf', extension: '.pdf' },
-}
-
-function contentDisposition(type: 'inline' | 'attachment', fileName: string) {
-  return `${type}; filename="${fileName.replaceAll('"', '')}"`
 }
 
 export function withExtension(fileName: string, extension: string) {
@@ -53,9 +51,8 @@ export async function streamGoogleFile(file: FileWithAccount, range: string | un
   }
 
   res.status(response.status)
-  res.setHeader('Content-Type', responseMimeType)
+  setFileResponseHeaders(res, responseMimeType, responseFileName, options.disposition)
   res.setHeader('Accept-Ranges', 'bytes')
-  if (options.disposition) res.setHeader('Content-Disposition', contentDisposition(options.disposition, responseFileName))
 
   const contentLength = response.headers.get('content-length')
   const contentRange = response.headers.get('content-range')
@@ -66,15 +63,5 @@ export async function streamGoogleFile(file: FileWithAccount, range: string | un
     res.end()
     return
   }
-  const reader = response.body.getReader()
-  async function pump(): Promise<void> {
-    const { done, value } = await reader.read()
-    if (done) {
-      res.end()
-      return
-    }
-    res.write(Buffer.from(value))
-    return pump()
-  }
-  return pump()
+  await pipeline(response.body, res)
 }

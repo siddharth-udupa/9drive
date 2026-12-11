@@ -94,8 +94,7 @@ Try the live preview at **[9drive.zenhosta.com](https://9drive.zenhosta.com)**.
 
 **Accounts and admin**
 - Email/password sign-up (optional reCAPTCHA) or **Continue with Google**, which connects your first Drive automatically.
-- Google OAuth credentials can be set in **Settings**. No `.env` editing needed.
-- Backup/restore and one-click updates from Settings (for PM2 setups).
+- Instance administrators can manage global Google OAuth credentials and run supported updates from Settings. PostgreSQL backups and restores use the database operator's tools.
 
 ## Quick start
 
@@ -109,7 +108,7 @@ You only need Docker. PostgreSQL is included.
 git clone https://github.com/zenhosta/9drive.git
 cd 9drive
 cp .env.docker.example .env      # Windows PowerShell: Copy-Item .env.docker.example .env
-# open .env and set JWT_ACCESS_SECRET and TOKEN_ENCRYPTION_KEY to long random strings
+# open .env and set POSTGRES_PASSWORD, JWT_ACCESS_SECRET, and TOKEN_ENCRYPTION_KEY to long random strings
 docker compose up -d --build
 ```
 
@@ -117,7 +116,7 @@ Then open **http://localhost:5173** and create an account. 🎉
 
 What happens behind the scenes:
 - The backend runs the database migrations on every start, so updating an existing install keeps your data.
-- If `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in `.env` are real values, the Google config is saved automatically. If they are blank, the app still starts and you can add them later in **Settings → Google Credentials**.
+- If `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in `.env` are real values, the Google config is saved automatically. You can also seed it later or configure it in an administrator's Settings.
 
 | Service  | URL                     |
 | -------- | ----------------------- |
@@ -183,8 +182,8 @@ Create `backend/.env`:
 DATABASE_URL="postgresql://postgres@localhost:5432/9drive?schema=public"
 APP_PORT=4000
 FRONTEND_URL="http://localhost:5173"
-JWT_ACCESS_SECRET="change-this-jwt-secret-at-least-32-chars"
-TOKEN_ENCRYPTION_KEY="change-this-encryption-key-32bytes!"
+JWT_ACCESS_SECRET=""
+TOKEN_ENCRYPTION_KEY=""
 ACCESS_TOKEN_TTL_SECONDS=900
 REFRESH_TOKEN_TTL_DAYS=30
 MAX_UPLOAD_BYTES=5368709120
@@ -196,6 +195,8 @@ GOOGLE_CLIENT_ID=""
 GOOGLE_CLIENT_SECRET=""
 GOOGLE_REDIRECT_URI="http://localhost:4000/connected-accounts/google/callback"
 ```
+
+Fill in both empty keys with separate random values of at least 32 characters before starting the backend. Keep the encryption key for an existing installation so it can read its stored provider credentials.
 
 Create `frontend/.env`:
 
@@ -275,10 +276,12 @@ Google sign-in and Drive access need a free OAuth client from **Google Cloud Con
    - Authorized redirect URI: `http://localhost:4000/connected-accounts/google/callback`
    - Copy the **Client ID** and **Client Secret**.
 5. **Give the credentials to 9Drive.** Either way works:
-   - **In the app (easiest):** log in, open **Settings → Google Credentials**, paste the Client ID, Client Secret, and Redirect URI, then click **Save Configuration**.
+   - **In the app:** log in as the account configured by `SYSTEM_ADMIN_USER_ID`, open **Settings → Google Credentials**, paste the Client ID, Client Secret, and Redirect URI, then click **Save Configuration**.
    - **From the command line:** put `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` in `backend/.env` and run `cd backend && npm run seed:google-config`. With Docker, use `docker compose exec backend npm run seed:google-config`.
 
 Either way, the credentials are encrypted and stored in PostgreSQL as one global config. Google sign-in uses it too.
+
+Google sign-in requires HTTPS or localhost. If you registered with a password, sign in and connect the matching Google account in Settings before using Google to sign in. Incoming email invitations become visible after Google verifies the email on your 9Drive account.
 
 </details>
 
@@ -294,6 +297,8 @@ Either way, the credentials are encrypted and stored in PostgreSQL as one global
 | `FRONTEND_URL` | The frontend's URL. CORS only allows this origin. |
 | `JWT_ACCESS_SECRET` | Secret for signing access tokens. At least 32 characters, random. |
 | `TOKEN_ENCRYPTION_KEY` | Key for encrypting Google tokens and S3 credentials. At least 32 characters, random. |
+| `SYSTEM_ADMIN_USER_ID` | Optional. The trusted 9Drive user's UUID for global Google configuration and system updates. Find your account UUID in the authenticated `/auth/me` response. |
+| `S3_ALLOWED_ENDPOINTS` | Optional comma-separated URLs for S3-compatible endpoints approved by the operator. AWS S3 connections use the AWS endpoint when the endpoint field is blank. |
 | `ACCESS_TOKEN_TTL_SECONDS` | Access token lifetime (default `900`). |
 | `REFRESH_TOKEN_TTL_DAYS` | Refresh token lifetime (default `30`). |
 | `MAX_UPLOAD_BYTES` | Largest allowed upload (default 5 GB). |
@@ -326,7 +331,7 @@ The backend uses its existing Google connection to pin the storage account and d
 
 Keep the dashboard open during transfer. After a reload, select the original file when prompted. The app stores pending metadata and SHA-256 block hashes in IndexedDB, and checks the uploaded prefix before resuming a reselected file. The previous tab's writer lease can take up to about two and a half minutes to expire. If Google already has the entire file, reopening the dashboard or running **Sync Drive** can finish registration. A canceled upload stays out of the catalog if its previously issued Google URL finishes late. Cleanup checks the original object on long-running backends and during **Sync Drive**. Files that changed in storage may need review.
 
-Google Drive uploads from the dashboard inherit the destination's permissions. **Copy Link** creates a 9Drive share link. Use the explicit Google sharing action to grant access through Drive itself. S3 uploads still go through the backend and need a deployment that accepts the whole request for large files. The legacy multipart, resumable and API-key upload paths remain available. For the offset protocol, see [Google Drive resumable uploads](https://developers.google.com/workspace/drive/api/guides/manage-uploads#perform_a_resumable_upload).
+Google Drive uploads inherit the destination's permissions. **Copy Link** creates a 9Drive share link. Use the explicit Google sharing action to grant access through Drive itself. Review existing Drive permissions on files uploaded through older versions of the API, which could grant public editing by default. S3 uploads still go through the backend and need a deployment that accepts the whole request for large files. The legacy multipart, resumable and API-key upload paths remain available. For the offset protocol, see [Google Drive resumable uploads](https://developers.google.com/workspace/drive/api/guides/manage-uploads#perform_a_resumable_upload).
 
 ## Deploying to a server
 
@@ -349,14 +354,14 @@ Google Drive uploads from the dashboard inherit the destination's permissions. *
    - `FRONTEND_URL`: your public frontend URL, e.g. `https://9drive.yourdomain.com`
    - `VITE_API_URL`: your public backend URL, e.g. `https://api.9drive.yourdomain.com`
    - `GOOGLE_REDIRECT_URI`: e.g. `https://api.9drive.yourdomain.com/connected-accounts/google/callback`
-   - Strong random values for `JWT_ACCESS_SECRET` and `TOKEN_ENCRYPTION_KEY`
+   - Strong random values for `POSTGRES_PASSWORD`, `JWT_ACCESS_SECRET`, and `TOKEN_ENCRYPTION_KEY`
    - Your `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`
 3. **Start it:** `docker compose up -d --build`
 4. **Update Google Cloud Console:** add your frontend URL under *Authorized JavaScript origins* and your redirect URI under *Authorized redirect URIs*.
 
 Production tips:
 - Put the frontend and backend behind an HTTPS reverse proxy.
-- Don't expose the PostgreSQL port to the internet.
+- Keep PostgreSQL on a private network. Use `pg_dump` and `pg_restore` from the deployment environment for database backups and restores.
 - Rebuild the frontend whenever `VITE_API_URL` or `VITE_RECAPTCHA_SITE_KEY` changes.
 - Publish the OAuth consent screen when you're ready. Google may ask to verify public apps.
 
@@ -419,11 +424,11 @@ Authenticated routes expect `Authorization: Bearer <accessToken>`.
 Health        GET  /health
 
 Auth          POST /auth/register · POST /auth/login · POST /auth/refresh · POST /auth/logout · GET /auth/me
-              GET  /auth/google/url · GET /auth/google/callback · POST /auth/google/exchange
+              GET  /auth/google/url · GET /auth/google/callback · POST /auth/google/complete · POST /auth/google/exchange
 
 Accounts      GET  /connected-accounts · DELETE /connected-accounts/:id · POST /connected-accounts/:id/sync-quota
               GET  /connected-accounts/google/connect-url · GET /connected-accounts/google/callback
-              POST /connected-accounts/s3
+              POST /connected-accounts/google/complete · POST /connected-accounts/s3
 
 Storage       GET  /storage/summary · GET /storage/breakdown
               GET  /storage/routing-policy · PATCH /storage/routing-policy

@@ -2,6 +2,7 @@ import { google } from 'googleapis'
 import { prisma } from '../../config/prisma.js'
 import { UploadError } from '../uploads/browser-upload.protocol.js'
 import { readDriveUpload } from '../uploads/browser-google.service.js'
+import { lockUploadRouting } from '../uploads/upload-routing.service.js'
 import { reconcileBrowserUpload, sweepCanceledBrowserUploads } from '../uploads/browser-upload.service.js'
 import { ensureGoogleAppFolder, getAuthedGoogleClient, syncGoogleQuota } from './google.service.js'
 
@@ -10,7 +11,7 @@ export async function syncGoogleAppFolderFiles(accountId: string, userId: string
   const drive = google.drive({ version: 'v3', auth: await getAuthedGoogleClient(account) })
   const appFolderId = await ensureGoogleAppFolder(account, drive)
   const userFolders = await prisma.folder.findMany({
-    where: { userId, connectedAccountId: account.id, deletedAt: null },
+    where: { userId, connectedAccountId: account.id },
     select: { id: true, providerFolderId: true },
   })
   const folderIdMap = new Map(userFolders.flatMap(({ id, providerFolderId }) => providerFolderId ? [[providerFolderId, id]] : []))
@@ -53,21 +54,26 @@ export async function syncGoogleAppFolderFiles(accountId: string, userId: string
       }
 
       const sizeBytes = BigInt(file.size ?? 0)
-      const folderId = folderIdMap.get(file.parents?.[0] ?? '') ?? null
       if (!existing) {
         if (session) continue
-        await prisma.file.create({ data: { ...scope, providerFileId: file.id, name: file.name, mimeType: file.mimeType, sizeBytes, folderId } })
+        const providerFileId = file.id
+        const name = file.name
+        const mimeType = file.mimeType
+        const parentId = folderIdMap.get(file.parents?.[0] ?? '')
+        await prisma.$transaction(async (db) => {
+          await lockUploadRouting(db, userId)
+          const folder = parentId ? await db.folder.findFirst({ where: { id: parentId, userId, deletedAt: null }, select: { id: true } }) : null
+          await db.file.create({ data: { ...scope, providerFileId, name, mimeType, sizeBytes, folderId: folder?.id ?? null } })
+        })
         created += 1
         continue
       }
 
-      // A browser upload is already cataloged in its chosen logical folder. Keep subsequent app moves and trash status.
-      const placement = session ? {} : { status: 'active', deletedAt: null, folderId }
-      if (existing.name !== file.name || existing.mimeType !== file.mimeType || existing.sizeBytes !== sizeBytes
-        || (!session && (existing.folderId !== folderId || existing.status !== 'active' || existing.deletedAt !== null))) {
+      // Preserve app moves and trash status when refreshing provider metadata.
+      if (existing.name !== file.name || existing.mimeType !== file.mimeType || existing.sizeBytes !== sizeBytes) {
         const result = await prisma.file.updateMany({
           where: { id: existing.id, updatedAt: existing.updatedAt },
-          data: { name: file.name, mimeType: file.mimeType, sizeBytes, ...placement },
+          data: { name: file.name, mimeType: file.mimeType, sizeBytes },
         })
         updated += result.count
       }

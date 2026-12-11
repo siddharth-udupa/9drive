@@ -352,12 +352,12 @@ async function cleanupCanceledUpload(session: BrowserSession) {
     if (object) {
       const { file, etag } = object
       if (file.trashed && file.appProperties?.[uploadMarker] === session.id) return updateCleanup(session, null)
-      if (!matchesDriveUpload(session, file) || !session.providerParentId || !file.parents?.includes(session.providerParentId)
+      if (!etag || etag.startsWith('W/') || !matchesDriveUpload(session, file) || !session.providerParentId || !file.parents?.includes(session.providerParentId)
         || file.name !== session.fileName || !file.createdTime || file.createdTime !== file.modifiedTime) return review()
       try {
         await googleUploadRequest(() => context.drive.files.update({
           fileId, requestBody: { trashed: true }, fields: 'id,trashed',
-        }, { ...googleRequestOptions, ...(etag ? { headers: { 'If-Match': etag } } : {}) }), 'object')
+        }, { ...googleRequestOptions, headers: { 'If-Match': etag } }), 'object')
       } catch (error) {
         if (error instanceof UploadError && error.code === 'UPLOAD_OBJECT_CHANGED') return review()
         throw error

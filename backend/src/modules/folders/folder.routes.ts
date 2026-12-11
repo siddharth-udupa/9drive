@@ -3,8 +3,9 @@ import { google } from 'googleapis'
 import { z } from 'zod'
 import { prisma } from '../../config/prisma.js'
 import { requireAuth, type AuthRequest } from '../../middleware/auth.middleware.js'
-import { getAuthedGoogleClient, syncGoogleQuota, ensureGoogleAppFolder } from '../google/google.service.js'
+import { getAuthedGoogleClient, ensureGoogleAppFolder } from '../google/google.service.js'
 import { createAuditLog } from '../../utils/audit.js'
+import { lockUploadRouting } from '../uploads/upload-routing.service.js'
 
 export const folderRouter = Router()
 folderRouter.use(requireAuth)
@@ -260,54 +261,27 @@ folderRouter.patch('/:id', async (req: AuthRequest, res, next) => {
 
 folderRouter.delete('/:id', async (req: AuthRequest, res, next) => {
   try {
+    const userId = req.user!.id
     const rootId = String(req.params.id)
-    const root = await prisma.folder.findFirstOrThrow({ where: { id: rootId, userId: req.user!.id, deletedAt: null } })
-    const folders = await prisma.folder.findMany({ where: { userId: req.user!.id, deletedAt: null }, select: { id: true, parentId: true } })
-    const folderIds = new Set<string>([root.id])
-    let changed = true
-    while (changed) {
-      changed = false
-      for (const folder of folders) {
-        if (folder.parentId && folderIds.has(folder.parentId) && !folderIds.has(folder.id)) {
-          folderIds.add(folder.id)
-          changed = true
+    const root = await prisma.$transaction(async (db) => {
+      await lockUploadRouting(db, userId)
+      const folder = await db.folder.findFirstOrThrow({ where: { id: rootId, userId, deletedAt: null } })
+      const folders = await db.folder.findMany({ where: { userId, deletedAt: null }, select: { id: true, parentId: true } })
+      const folderIds = new Set([rootId])
+      for (const parentId of folderIds) {
+        for (const child of folders) {
+          if (child.parentId === parentId) folderIds.add(child.id)
         }
       }
-    }
 
-    const files = await prisma.file.findMany({ where: { userId: req.user!.id, status: 'active', folderId: { in: [...folderIds] } }, include: { connectedAccount: true } })
-    const syncedAccountIds = new Set<string>()
-    for (const file of files) {
-      try {
-        const auth = await getAuthedGoogleClient(file.connectedAccount)
-        const drive = google.drive({ version: 'v3', auth })
-        await drive.files.delete({ fileId: file.providerFileId })
-        syncedAccountIds.add(file.connectedAccountId)
-      } catch {
-        // Keep going so one failure does not block the whole deletion
-      }
-    }
+      // Google folders can still contain files that have moved elsewhere in 9Drive.
+      const ids = [...folderIds]
+      await db.file.updateMany({ where: { userId, folderId: { in: ids } }, data: { folderId: null } })
+      await db.folder.updateMany({ where: { userId, id: { in: ids } }, data: { deletedAt: new Date() } })
+      return folder
+    })
 
-    // Delete folders on Google Drive
-    const foldersToDelete = await prisma.folder.findMany({ where: { id: { in: [...folderIds] }, userId: req.user!.id }, include: { connectedAccount: true } })
-    for (const f of foldersToDelete) {
-      if (f.providerFolderId && f.connectedAccount) {
-        try {
-          const auth = await getAuthedGoogleClient(f.connectedAccount)
-          const drive = google.drive({ version: 'v3', auth })
-          await drive.files.delete({ fileId: f.providerFolderId })
-          if (f.connectedAccountId) syncedAccountIds.add(f.connectedAccountId)
-        } catch {
-          // ignore
-        }
-      }
-    }
-
-    await prisma.file.updateMany({ where: { id: { in: files.map((file) => file.id) } }, data: { status: 'deleted', deletedAt: new Date() } })
-    await prisma.folder.updateMany({ where: { id: { in: [...folderIds] }, userId: req.user!.id }, data: { deletedAt: new Date() } })
-    for (const accountId of syncedAccountIds) await syncGoogleQuota(accountId).catch(() => undefined)
-
-    await createAuditLog(req.user!.id, 'DELETE_FOLDER', 'folder', root.id, { name: root.name })
+    await createAuditLog(userId, 'DELETE_FOLDER', 'folder', root.id, { name: root.name })
     return res.json({ status: 'ok' })
   } catch (error) {
     return next(error)

@@ -1,14 +1,11 @@
 import { Router } from 'express'
-import { google } from 'googleapis'
 import { z } from 'zod'
-import { env } from '../../config/env.js'
 import { prisma } from '../../config/prisma.js'
 import { requireAuth, type AuthRequest } from '../../middleware/auth.middleware.js'
-import { decryptText, encryptText, hashToken, randomToken } from '../../utils/crypto.js'
-import { hashPassword } from '../../utils/password.js'
-import { normalizeEmail } from '../../utils/email.js'
-import { createOAuthClient, syncGoogleQuota } from '../google/google.service.js'
-import { syncS3Quota, testS3Connection } from '../s3/s3.service.js'
+import { encryptText, randomToken } from '../../utils/crypto.js'
+import { syncGoogleQuota } from '../google/google.service.js'
+import { completeGoogleOAuth, googleOAuthCallback, oauthChallengeSchema, oauthCompletionSchema, startGoogleOAuth } from '../google/google-oauth-flow.js'
+import { syncS3Quota, testS3Connection, validateS3Address } from '../s3/s3.service.js'
 
 export const connectedAccountRouter = Router()
 
@@ -64,25 +61,18 @@ connectedAccountRouter.get('/', requireAuth, async (req: AuthRequest, res, next)
 })
 
 async function createGoogleConnectUrl(req: AuthRequest) {
-  const query = z.object({ providerConfigId: z.string().min(1).optional() }).parse(req.query)
+  const userId = req.user!.id
+  const query = z.object({ providerConfigId: z.string().min(1).optional(), challenge: oauthChallengeSchema }).parse(req.query)
   const config = query.providerConfigId
-    ? await prisma.providerConfig.findFirstOrThrow({ where: { id: query.providerConfigId, OR: [{ userId: req.user!.id }, { userId: null }], provider: 'google_drive', status: 'active' } })
+    ? await prisma.providerConfig.findFirstOrThrow({ where: { id: query.providerConfigId, OR: [{ userId }, { userId: null }], provider: 'google_drive', status: 'active' } })
     : await prisma.providerConfig.findFirstOrThrow({ where: { userId: null, provider: 'google_drive', status: 'active' }, orderBy: { createdAt: 'desc' } })
-  const state = randomToken()
-  await prisma.oauthState.create({ data: { userId: req.user!.id, providerConfigId: config.id, flow: 'connect', stateHash: hashToken(state), expiresAt: new Date(Date.now() + 10 * 60_000) } })
-  const client = createOAuthClient(config)
-  return client.generateAuthUrl({
-    access_type: 'offline',
-    prompt: 'consent',
-    include_granted_scopes: true,
-    scope: config.scopes as string[],
-    state,
-  })
+  return startGoogleOAuth(config, query.challenge, userId)
 }
 
 connectedAccountRouter.post('/s3', requireAuth, async (req: AuthRequest, res, next) => {
   try {
     const body = s3ConnectSchema.parse(req.body)
+    validateS3Address(body)
     const providerConfig = await prisma.providerConfig.findFirstOrThrow({ where: { provider: 'google_drive', status: 'active' }, orderBy: { createdAt: 'desc' } })
     const providerAccountId = `${body.bucket}:${body.endpoint || body.region}`
     const existingAccount = await prisma.connectedAccount.findUnique({ where: { userId_provider_providerAccountId: { userId: req.user!.id, provider: 's3', providerAccountId } } })
@@ -159,8 +149,8 @@ connectedAccountRouter.post('/s3', requireAuth, async (req: AuthRequest, res, ne
 
 connectedAccountRouter.get('/google/connect-url', requireAuth, async (req: AuthRequest, res, next) => {
   try {
-    const url = await createGoogleConnectUrl(req)
-    return res.json({ url })
+    res.setHeader('Cache-Control', 'no-store')
+    return res.json(await createGoogleConnectUrl(req))
   } catch (error) {
     return next(error)
   }
@@ -168,116 +158,40 @@ connectedAccountRouter.get('/google/connect-url', requireAuth, async (req: AuthR
 
 connectedAccountRouter.get('/google/connect', requireAuth, async (req: AuthRequest, res, next) => {
   try {
-    const url = await createGoogleConnectUrl(req)
+    const { url } = await createGoogleConnectUrl(req)
+    res.setHeader('Cache-Control', 'no-store')
     return res.redirect(url)
   } catch (error) {
     return next(error)
   }
 })
 
-connectedAccountRouter.get('/google/callback', async (req, res, next) => {
+connectedAccountRouter.get('/google/callback', googleOAuthCallback)
+
+connectedAccountRouter.post('/google/complete', requireAuth, async (req: AuthRequest, res, next) => {
   try {
-    const query = z.object({ code: z.string(), state: z.string() }).parse(req.query)
-    const oauthState = await prisma.oauthState.findUniqueOrThrow({ where: { stateHash: hashToken(query.state) }, include: { providerConfig: true } })
-    if (oauthState.usedAt || oauthState.expiresAt < new Date()) return res.status(400).json({ code: 'GOOGLE_OAUTH_STATE_INVALID', message: 'OAuth state expired.' })
-    const client = createOAuthClient(oauthState.providerConfig)
-    const tokenResult = await client.getToken(query.code)
-    const tokens = tokenResult.tokens
-    if (!tokens.access_token) return res.status(400).json({ code: 'GOOGLE_OAUTH_FAILED', message: 'Google did not return required tokens.' })
-    client.setCredentials(tokens)
-    const oauth2 = google.oauth2({ version: 'v2', auth: client })
-    const profile = await oauth2.userinfo.get()
-    const providerAccountId = profile.data.id
-    const email = profile.data.email ? normalizeEmail(profile.data.email) : undefined
-    if (!providerAccountId || !email) return res.status(400).json({ code: 'GOOGLE_PROFILE_FAILED', message: 'Google profile missing id or email.' })
-
-    if (oauthState.flow === 'login') {
-      const name = profile.data.name || email.split('@')[0] || 'Google User'
-      const user = await prisma.user.upsert({
-        where: { email },
-        create: { email, name, passwordHash: await hashPassword(randomToken(32)) },
-        update: { name },
+    const userId = req.user!.id
+    const input = oauthCompletionSchema.parse(req.body)
+    const google = await completeGoogleOAuth(input, userId).catch(() => null)
+    if (!google) return res.status(400).json({ code: 'GOOGLE_OAUTH_FAILED', message: 'Google authorization expired or failed. Start again.' })
+    const { connection, providerAccountId } = google
+    const identity = { userId, provider: 'google_drive', providerAccountId }
+    const account = await prisma.$transaction(async (db) => {
+      const existing = await db.connectedAccount.findUnique({ where: { userId_provider_providerAccountId: identity } })
+      const refreshTokenEncrypted = google.refreshTokenEncrypted ?? existing?.refreshTokenEncrypted
+      if (!refreshTokenEncrypted) return null
+      const data = { ...connection, refreshTokenEncrypted }
+      const account = await db.connectedAccount.upsert({
+        where: { userId_provider_providerAccountId: identity }, create: { ...identity, ...data }, update: data,
       })
-      const existingAccount = await prisma.connectedAccount.findUnique({ where: { userId_provider_providerAccountId: { userId: user.id, provider: 'google_drive', providerAccountId } } })
-      const refreshTokenEncrypted = tokens.refresh_token ? encryptText(tokens.refresh_token) : existingAccount?.refreshTokenEncrypted
-      if (!refreshTokenEncrypted) {
-        console.error('Google login failed: no refresh token received and no existing account. Has refresh_token:', !!tokens.refresh_token)
-        return res.redirect(`${env.FRONTEND_URL}/google-auth?status=error`)
-      }
-      const account = await prisma.connectedAccount.upsert({
-        where: { userId_provider_providerAccountId: { userId: user.id, provider: 'google_drive', providerAccountId } },
-        create: {
-          userId: user.id,
-          providerConfigId: oauthState.providerConfigId,
-          provider: 'google_drive',
-          providerAccountId,
-          email,
-          displayName: profile.data.name,
-          avatarUrl: profile.data.picture,
-          accessTokenEncrypted: encryptText(tokens.access_token),
-          refreshTokenEncrypted,
-          tokenExpiresAt: new Date(tokens.expiry_date ?? Date.now() + 3600_000),
-          scopes: oauthState.providerConfig.scopes as string[],
-          status: 'connected',
-        },
-        update: {
-          providerConfigId: oauthState.providerConfigId,
-          email,
-          displayName: profile.data.name,
-          avatarUrl: profile.data.picture,
-          accessTokenEncrypted: encryptText(tokens.access_token),
-          refreshTokenEncrypted,
-          tokenExpiresAt: new Date(tokens.expiry_date ?? Date.now() + 3600_000),
-          scopes: oauthState.providerConfig.scopes as string[],
-          status: 'connected',
-        },
-      })
-      await prisma.oauthState.update({ where: { id: oauthState.id }, data: { usedAt: new Date(), userId: user.id } })
-      await syncGoogleQuota(account.id).catch(() => undefined)
-      const handoffToken = randomToken()
-      await prisma.authHandoff.create({ data: { userId: user.id, tokenHash: hashToken(handoffToken), expiresAt: new Date(Date.now() + 5 * 60_000) } })
-      return res.redirect(`${env.FRONTEND_URL}/google-auth?token=${handoffToken}`)
-    }
-
-    if (oauthState.flow !== 'connect' || !oauthState.userId) return res.status(400).json({ code: 'GOOGLE_OAUTH_STATE_INVALID', message: 'OAuth state expired.' })
-    const existingAccount = await prisma.connectedAccount.findUnique({ where: { userId_provider_providerAccountId: { userId: oauthState.userId, provider: 'google_drive', providerAccountId } } })
-    const refreshTokenEncrypted = tokens.refresh_token ? encryptText(tokens.refresh_token) : existingAccount?.refreshTokenEncrypted
-    if (!refreshTokenEncrypted) return res.status(400).json({ code: 'GOOGLE_OAUTH_FAILED', message: 'Google did not return required tokens.' })
-
-    const account = await prisma.connectedAccount.upsert({
-      where: { userId_provider_providerAccountId: { userId: oauthState.userId, provider: 'google_drive', providerAccountId } },
-      create: {
-        userId: oauthState.userId,
-        providerConfigId: oauthState.providerConfigId,
-        provider: 'google_drive',
-        providerAccountId,
-        email,
-        displayName: profile.data.name,
-        avatarUrl: profile.data.picture,
-        accessTokenEncrypted: encryptText(tokens.access_token),
-        refreshTokenEncrypted,
-        tokenExpiresAt: new Date(tokens.expiry_date ?? Date.now() + 3600_000),
-        scopes: oauthState.providerConfig.scopes as string[],
-        status: 'connected',
-      },
-      update: {
-        providerConfigId: oauthState.providerConfigId,
-        email,
-        displayName: profile.data.name,
-        avatarUrl: profile.data.picture,
-        accessTokenEncrypted: encryptText(tokens.access_token),
-        refreshTokenEncrypted,
-        tokenExpiresAt: new Date(tokens.expiry_date ?? Date.now() + 3600_000),
-        scopes: oauthState.providerConfig.scopes as string[],
-        status: 'connected',
-      },
+      await db.user.updateMany({ where: { id: userId, email: connection.email, emailVerifiedAt: null }, data: { emailVerifiedAt: new Date() } })
+      return account
     })
-    await prisma.oauthState.update({ where: { id: oauthState.id }, data: { usedAt: new Date() } })
-    await syncGoogleQuota(account.id)
-    return res.redirect(`${env.FRONTEND_URL}/google-connected?status=success`)
+    if (!account) return res.status(400).json({ code: 'GOOGLE_OAUTH_FAILED', message: 'Google did not grant offline access. Connect again.' })
+    void syncGoogleQuota(account.id).catch(() => undefined)
+    return res.json({ status: 'ok' })
   } catch (error) {
-    console.error('Google OAuth callback failed:', error)
-    return res.redirect(`${env.FRONTEND_URL}/google-connected?status=error`)
+    return next(error)
   }
 })
 

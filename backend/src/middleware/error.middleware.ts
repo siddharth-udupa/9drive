@@ -34,7 +34,10 @@ function send(res: Response, status: number, code: string, message: string) {
   return res.status(status).json({ code, message })
 }
 
-export function errorMiddleware(error: unknown, _req: Request, res: Response, _next: NextFunction) {
+export function errorMiddleware(error: unknown, _req: Request, res: Response, next: NextFunction) {
+  if (res.destroyed) return
+  if (res.headersSent) return next(error)
+
   if (error instanceof ZodError) {
     const issue = error.issues[0]
     const message = issue?.message || 'Invalid request data.'

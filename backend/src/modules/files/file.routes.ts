@@ -13,6 +13,7 @@ import { googleDownloadExportMimeTypes, normalizeHeaders, withExtension } from '
 import { GetObjectCommand } from '@aws-sdk/client-s3'
 import { Readable } from 'node:stream'
 import { createAuditLog } from '../../utils/audit.js'
+import { lockUploadRouting } from '../uploads/upload-routing.service.js'
 
 
 
@@ -22,10 +23,10 @@ fileRouter.get('/preview/:token', async (req, res, next) => {
   try {
     const token = String(req.params.token)
     const preview = await prisma.filePreviewToken.findFirst({
-      where: { tokenHash: hashToken(token), expiresAt: { gt: new Date() } },
+      where: { tokenHash: hashToken(token), expiresAt: { gt: new Date() }, file: { status: 'active', connectedAccount: { status: 'connected' } } },
       include: { file: { include: { connectedAccount: true } } },
     })
-    if (!preview || preview.file.status !== 'active') return res.status(404).json({ code: 'PREVIEW_NOT_FOUND', message: 'Preview token not found.' })
+    if (!preview) return res.status(404).json({ code: 'PREVIEW_NOT_FOUND', message: 'Preview token not found.' })
     return streamProviderFile(preview.file, req.headers.range, res, { disposition: 'inline' })
   } catch (error) {
     return next(error)
@@ -109,8 +110,12 @@ const batchFileSchema = z.object({ fileIds: z.array(z.string().min(1)).min(1).ma
 fileRouter.patch('/batch', async (req: AuthRequest, res, next) => {
   try {
     const body = batchFileSchema.extend({ folderId: z.string().nullable().optional() }).parse(req.body)
-    if (body.folderId) await prisma.folder.findFirstOrThrow({ where: { id: body.folderId, userId: req.user!.id, deletedAt: null } })
-    const result = await prisma.file.updateMany({ where: { id: { in: body.fileIds }, userId: req.user!.id, status: 'active' }, data: { folderId: body.folderId ?? null } })
+    const userId = req.user!.id
+    const result = await prisma.$transaction(async (db) => {
+      await lockUploadRouting(db, userId)
+      if (body.folderId) await db.folder.findFirstOrThrow({ where: { id: body.folderId, userId, deletedAt: null } })
+      return db.file.updateMany({ where: { id: { in: body.fileIds }, userId, status: 'active' }, data: { folderId: body.folderId ?? null } })
+    })
     await createAuditLog(req.user!.id, 'MOVE_FILES', 'file', undefined, { count: result.count, folderId: body.folderId })
     return res.json({ status: 'ok', moved: result.count })
   } catch (error) {
@@ -284,10 +289,16 @@ fileRouter.patch('/:id', async (req: AuthRequest, res, next) => {
     const body = z.object({ name: z.string().min(1).max(255).optional(), folderId: z.string().nullable().optional() }).parse(req.body)
     const fileId = String(req.params.id)
     const file = await prisma.file.findFirstOrThrow({ where: { id: fileId, userId: req.user!.id }, include: { connectedAccount: true } })
-    const drive = file.provider === 's3' ? null : google.drive({ version: 'v3', auth: await getAuthedGoogleClient(file.connectedAccount) })
     if (body.folderId) await prisma.folder.findFirstOrThrow({ where: { id: body.folderId, userId: req.user!.id, deletedAt: null } })
-    if (body.name && drive) await drive.files.update({ fileId: file.providerFileId, requestBody: { name: body.name } })
-    const updated = await prisma.file.update({ where: { id: file.id }, data: { ...(body.name ? { name: body.name } : {}), ...(body.folderId !== undefined ? { folderId: body.folderId } : {}) }, include: { connectedAccount: { select: { id: true, email: true, provider: true } }, folder: { select: { id: true, name: true } } } })
+    if (body.name && file.provider === 'google_drive') {
+      const drive = google.drive({ version: 'v3', auth: await getAuthedGoogleClient(file.connectedAccount) })
+      await drive.files.update({ fileId: file.providerFileId, requestBody: { name: body.name } })
+    }
+    const updated = await prisma.$transaction(async (db) => {
+      await lockUploadRouting(db, file.userId)
+      if (body.folderId) await db.folder.findFirstOrThrow({ where: { id: body.folderId, userId: file.userId, deletedAt: null } })
+      return db.file.update({ where: { id: file.id }, data: { name: body.name, folderId: body.folderId }, include: { connectedAccount: { select: { id: true, email: true, provider: true } }, folder: { select: { id: true, name: true } } } })
+    })
     await createAuditLog(req.user!.id, 'UPDATE_FILE', 'file', updated.id, { name: updated.name, updates: body })
     return res.json({ file: { ...updated, sizeBytes: updated.sizeBytes.toString() } })
   } catch (error) {
