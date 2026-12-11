@@ -15,6 +15,7 @@
     "seed:google-config": "tsx src/scripts/seed-google-config.ts",
     "seed:google-config:docker": "tsx src/scripts/seed-google-config-if-present.ts",
     "test:s3": "tsx src/scripts/test-s3-connection.ts",
+    "test:browser-upload": "node --import tsx test/browser-upload.test.ts",
     "test:api-upload": "tsx src/scripts/test-api-upload.ts"
   },
   "keywords": [],

@@ -43,11 +43,19 @@ export function buildS3ObjectKey(config: Pick<S3Config, 'prefix'>, userId: strin
   return `${config.prefix.replace(/^\/+|\/+$/g, '')}/${userId}/${fileId}/${safeFileName(fileName)}`
 }
 
-export async function uploadS3Object(config: S3Config, key: string, body: NodeJS.ReadableStream, mimeType: string) {
+export async function uploadS3Object(config: S3Config, key: string, body: NodeJS.ReadableStream, mimeType: string, options?: {
+  contentLength: number
+  metadata: Record<string, string>
+  abortController: AbortController
+}) {
   const client = createS3Client(config)
   await new Upload({
     client,
-    params: { Bucket: config.bucket, Key: key, Body: body as Readable, ContentType: mimeType },
+    abortController: options?.abortController,
+    params: {
+      Bucket: config.bucket, Key: key, Body: body as Readable, ContentType: mimeType,
+      ContentLength: options?.contentLength, Metadata: options?.metadata,
+    },
   }).done()
 }
 

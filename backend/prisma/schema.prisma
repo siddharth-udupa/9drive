@@ -224,6 +224,7 @@ model File {
   folder             Folder?          @relation(fields: [folderId], references: [id], onDelete: SetNull)
   shares             FileShare[]
   previewTokens      FilePreviewToken[]
+  completedUpload    UploadSession?   @relation("CompletedBrowserUpload")
 
   @@index([userId])
   @@index([userId, status, createdAt])
@@ -310,12 +311,30 @@ model UploadSession {
   errorMessage             String?           @map("error_message") @db.Text
   createdAt                DateTime          @default(now()) @map("created_at")
   completedAt              DateTime?         @map("completed_at")
+  clientRequestId          String?           @map("client_request_id") @db.Uuid
+  requestFingerprint       String?           @map("request_fingerprint") @db.VarChar(64)
+  expectedProviderFileId   String?           @unique @map("expected_provider_file_id") @db.VarChar(191)
+  providerParentId         String?           @map("provider_parent_id") @db.VarChar(191)
+  googleSessionUriEncrypted String?          @map("google_session_uri_encrypted") @db.Text
+  providerExpiresAt        DateTime?         @map("provider_expires_at")
+  reservationExpiresAt     DateTime?         @map("reservation_expires_at")
+  transport                String?           @db.VarChar(16)
+  writerId                 String?           @map("writer_id") @db.Uuid
+  writerExpiresAt          DateTime?         @map("writer_expires_at")
+  operationId              String?           @map("operation_id") @db.Uuid
+  operationExpiresAt       DateTime?         @map("operation_expires_at")
+  cleanupAfter             DateTime?         @map("cleanup_after")
+  completedFileId          String?           @unique @map("completed_file_id") @db.Text
   user                     User              @relation(fields: [userId], references: [id], onDelete: Cascade)
   targetConnectedAccount   ConnectedAccount? @relation(fields: [targetConnectedAccountId], references: [id], onDelete: SetNull)
   folder                   Folder?           @relation("UploadSessionFolder", fields: [folderId], references: [id], onDelete: SetNull)
+  completedFile            File?             @relation("CompletedBrowserUpload", fields: [completedFileId], references: [id], onDelete: SetNull)
 
+  @@unique([userId, clientRequestId])
   @@index([userId])
   @@index([folderId])
+  @@index([userId, status, reservationExpiresAt])
+  @@index([status, cleanupAfter])
   @@map("upload_sessions")
 }
 

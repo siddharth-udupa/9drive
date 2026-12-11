@@ -1,4 +1,4 @@
-import { google } from 'googleapis'
+import { google, type drive_v3 } from 'googleapis'
 import type { ConnectedAccount, ProviderConfig } from '@prisma/client'
 import { prisma } from '../../config/prisma.js'
 import { decryptText, encryptText } from '../../utils/crypto.js'
@@ -71,113 +71,29 @@ function escapeDriveQueryValue(value: string) {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
 }
 
-export async function ensureGoogleAppFolder(account: ConnectedAccount) {
-  const auth = await getAuthedGoogleClient(account)
-  const drive = google.drive({ version: 'v3', auth })
+export async function ensureGoogleAppFolder(account: ConnectedAccount, client?: drive_v3.Drive) {
+  const drive = client ?? google.drive({ version: 'v3', auth: await getAuthedGoogleClient(account) })
   const queryName = escapeDriveQueryValue(appFolderName)
-  const existing = await drive.files.list({
+  const options = { timeout: 10_000 }
+  const findFolder = async () => (await drive.files.list({
     q: `name = '${queryName}' and mimeType = '${googleDriveFolderMimeType}' and 'root' in parents and trashed = false`,
     spaces: 'drive',
-    fields: 'files(id,name)',
+    fields: 'files(id)',
+    orderBy: 'createdTime',
     pageSize: 1,
-  })
-  const folderId = existing.data.files?.[0]?.id ?? (await drive.files.create({
-    requestBody: { name: appFolderName, mimeType: googleDriveFolderMimeType, parents: ['root'] },
-    fields: 'id',
-  })).data.id
+  }, options)).data.files?.[0]?.id
 
-  if (!folderId) throw new Error('Failed to create Google Drive app folder.')
-  return folderId
-}
+  const existing = await findFolder()
+  if (existing) return existing
 
-export type GoogleAppFolderSyncResult = {
-  accountId: string
-  created: number
-  updated: number
-  deleted: number
-}
-
-type DriveFileMetadata = {
-  id: string
-  name: string
-  mimeType: string
-  sizeBytes: bigint
-  parentId: string
-}
-
-export async function syncGoogleAppFolderFiles(accountId: string, userId: string): Promise<GoogleAppFolderSyncResult> {
-  const account = await prisma.connectedAccount.findFirstOrThrow({ where: { id: accountId, userId, provider: 'google_drive', status: 'connected' } })
-  const auth = await getAuthedGoogleClient(account)
-  const drive = google.drive({ version: 'v3', auth })
-  const appFolderId = await ensureGoogleAppFolder(account)
-
-  const userFolders = await prisma.folder.findMany({
-    where: { userId, connectedAccountId: account.id, deletedAt: null },
-    select: { id: true, providerFolderId: true }
-  })
-  const parentIds = [
-    appFolderId,
-    ...userFolders.map((f) => f.providerFolderId).filter((id): id is string => !!id)
-  ]
-
-  const driveFiles: DriveFileMetadata[] = []
-  let pageToken: string | undefined
-
-  const parentsQuery = parentIds.map((id) => `'${id}' in parents`).join(' or ')
-  const q = `(${parentsQuery}) and mimeType != '${googleDriveFolderMimeType}' and trashed = false`
-
-  do {
-    const response = await drive.files.list({
-      q,
-      spaces: 'drive',
-      fields: 'nextPageToken,files(id,name,mimeType,size,parents)',
-      pageSize: 1000,
-      pageToken,
-    })
-    for (const file of response.data.files ?? []) {
-      if (!file.id || !file.name || !file.mimeType) continue
-      const parentId = file.parents?.[0] ?? appFolderId
-      driveFiles.push({ id: file.id, name: file.name, mimeType: file.mimeType, sizeBytes: BigInt(file.size ?? 0), parentId })
-    }
-    pageToken = response.data.nextPageToken ?? undefined
-  } while (pageToken)
-
-  const existingFiles = await prisma.file.findMany({ where: { userId, connectedAccountId: account.id, provider: 'google_drive' } })
-  const existingByProviderId = new Map(existingFiles.map((file) => [file.providerFileId, file]))
-  const driveFileIds = new Set(driveFiles.map((file) => file.id))
-  let created = 0
-  let updated = 0
-  let deleted = 0
-
-  const folderIdMap = new Map(userFolders.map((f) => [f.providerFolderId, f.id]))
-
-  for (const driveFile of driveFiles) {
-    const dbFolderId = driveFile.parentId === appFolderId ? null : (folderIdMap.get(driveFile.parentId) ?? null)
-    const existing = existingByProviderId.get(driveFile.id)
-    if (!existing) {
-      await prisma.file.create({
-        data: { userId, connectedAccountId: account.id, provider: 'google_drive', providerFileId: driveFile.id, name: driveFile.name, mimeType: driveFile.mimeType, sizeBytes: driveFile.sizeBytes, status: 'active', folderId: dbFolderId },
-      })
-      created += 1
-      continue
-    }
-
-    const needsUpdate = existing.name !== driveFile.name || existing.mimeType !== driveFile.mimeType || existing.sizeBytes !== driveFile.sizeBytes || existing.status !== 'active' || existing.deletedAt !== null || existing.folderId !== dbFolderId
-    if (needsUpdate) {
-      await prisma.file.update({
-        where: { id: existing.id },
-        data: { name: driveFile.name, mimeType: driveFile.mimeType, sizeBytes: driveFile.sizeBytes, status: 'active', deletedAt: null, folderId: dbFolderId },
-      })
-      updated += 1
-    }
-  }
-
-  const missingActiveIds = existingFiles.filter((file) => file.status === 'active' && !driveFileIds.has(file.providerFileId)).map((file) => file.id)
-  if (missingActiveIds.length > 0) {
-    const result = await prisma.file.updateMany({ where: { id: { in: missingActiveIds }, userId }, data: { status: 'deleted', deletedAt: new Date() } })
-    deleted = result.count
-  }
-
-  await syncGoogleQuota(account.id).catch(() => undefined)
-  return { accountId: account.id, created, updated, deleted }
+  // Serialize first-time creation across web, API and sync requests.
+  return prisma.$transaction(async (db) => {
+    await db.$queryRaw`SELECT id FROM connected_accounts WHERE id = ${account.id} FOR NO KEY UPDATE`
+    const folderId = await findFolder() ?? (await drive.files.create({
+      requestBody: { name: appFolderName, mimeType: googleDriveFolderMimeType, parents: ['root'] },
+      fields: 'id',
+    }, options)).data.id
+    if (!folderId) throw new Error('Failed to create Google Drive app folder.')
+    return folderId
+  }, { timeout: 25_000 })
 }
