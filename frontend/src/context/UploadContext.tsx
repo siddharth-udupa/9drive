@@ -1,205 +1,225 @@
-import { createContext, useContext, useState, type ReactNode } from 'react'
-import { API_URL, apiFetch } from '@/lib/api'
-import { getAccessToken } from '@/lib/auth'
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
+import { ApiError } from '@/lib/api'
+import { getStoredUser } from '@/lib/auth'
+import {
+  cancelBrowserUpload, checkBrowserUpload, confirmedBytes, DirectTransferFailed, newUploadId,
+  OriginalFileRequired, recoverBrowserUpload, transferBrowserUpload, type UploadView,
+} from '@/lib/browser-upload'
+import { getPendingUploads, removePendingUpload, savePendingUpload, type PendingUpload } from '@/lib/browser-upload-storage'
 
-export type UploadProgressStatus = 'uploading' | 'done' | 'error' | 'partial'
-export type UploadProgressFile = { name: string; size: number; percent: number; status: UploadProgressStatus }
-export type UploadProgressState = { open: boolean; fileName: string; percent: number; status: UploadProgressStatus; files: UploadProgressFile[] }
+type FileStatus = 'queued' | 'uploading' | 'verifying' | 'finalizing' | 'needs-file' | 'error' | 'done' | 'canceling' | 'canceled'
 
-type ResumableSession = { sessionId: string; file: File; folderId?: string | null; targetAccountId?: string | null }
-
-type UploadContextType = {
-  uploadProgress: UploadProgressState
-  setUploadProgress: React.Dispatch<React.SetStateAction<UploadProgressState>>
-  uploadFiles: (files: File[], folderId: string | null, targetAccountId?: string | null) => Promise<void>
-  retryFailedUpload: (fileName: string) => Promise<void>
+export type UploadProgressFile = {
+  id: string
+  name: string
+  size: number
+  percent: number
+  status: FileStatus
+  hasFile: boolean
+  message?: string
+  canRelay?: boolean
+  canRecover?: boolean
 }
 
-const UploadContext = createContext<UploadContextType | undefined>(undefined)
+type UploadJob = { record: PendingUpload; file?: File; originalFile?: File }
+type UploadContextValue = {
+  files: UploadProgressFile[]
+  open: boolean
+  setOpen: (open: boolean) => void
+  uploadFiles: (files: File[], folderId: string | null, targetAccountId?: string | null) => Promise<void>
+  retryUpload: (id: string, file?: File, through9Drive?: boolean) => Promise<void>
+  recoverToRoot: (id: string) => Promise<void>
+  cancelUpload: (id: string) => Promise<void>
+  stopUploads: () => void
+}
 
-export function UploadProvider({ children }: { children: ReactNode }) {
-  const [uploadProgress, setUploadProgress] = useState<UploadProgressState>({
-    open: false,
-    fileName: '',
-    percent: 0,
-    status: 'uploading',
-    files: []
-  })
-  const [resumableSessions, setResumableSessions] = useState<Record<string, ResumableSession>>({})
+const UploadContext = createContext<UploadContextValue | null>(null)
 
-  async function uploadSingleFileResumable(file: File, folderId: string | null, onProgress: (percent: number) => void, sessionIdToRetry?: string, targetAccountId?: string | null) {
-    // 4MB chunks (multiple of 256KB for Google Drive). Must stay below Vercel's
-    // 4.5MB function request-body limit, otherwise chunks are rejected at the
-    // platform with a CORS-less 413 (FUNCTION_PAYLOAD_TOO_LARGE).
-    const CHUNK_SIZE = 4 * 1024 * 1024
-    let sessionId = sessionIdToRetry || ''
-    let startOffset = 0
+function progressRow({ record, file }: UploadJob, status: FileStatus): UploadProgressFile {
+  return { id: record.requestId, name: record.fileName, size: record.size, percent: 0, status, hasFile: Boolean(file) }
+}
 
-    // Pre-save session parameters so that retry is functional even if the init API call fails
-    setResumableSessions(prev => ({
-      ...prev,
-      [file.name]: { sessionId, file, folderId, targetAccountId }
-    }))
+export function UploadProvider({ userId, children }: { userId: string; children: ReactNode }) {
+  const [files, setFiles] = useState<UploadProgressFile[]>([])
+  const [open, setOpen] = useState(false)
+  const jobs = useRef(new Map<string, UploadJob>())
+  const operations = useRef(new Map<string, AbortController>())
+  const writer = useRef<string | null>(null)
+  const stopped = useRef(false)
 
-    // 1. Initialize or get status
-    if (!sessionId) {
-      const initData = await apiFetch<{ sessionId: string; provider: string }>('/uploads/resumable/init', {
-        method: 'POST',
-        body: JSON.stringify({
-          fileName: file.name,
-          mimeType: file.type || 'application/octet-stream',
-          sizeBytes: String(file.size),
-          folderId: folderId || undefined,
-          targetAccountId: targetAccountId || undefined
-        })
-      })
-      sessionId = initData.sessionId
-      // Update session with the active sessionId
-      setResumableSessions(prev => ({
-        ...prev,
-        [file.name]: { sessionId, file, folderId, targetAccountId }
-      }))
-    } else {
-      const statusData = await apiFetch<{ status: string; offset: string }>(`/uploads/resumable/status/${sessionId}`)
-      startOffset = Number(statusData.offset)
-      if (statusData.status === 'completed') {
-        onProgress(100)
-        return
-      }
-    }
-
-    // 2. Upload chunk by chunk
-    while (startOffset < file.size) {
-      const endOffset = Math.min(startOffset + CHUNK_SIZE, file.size)
-      const chunk = file.slice(startOffset, endOffset)
-
-      // We use raw fetch with authorization header for binary stream upload
-      const response = await fetch(`${API_URL}/uploads/resumable/chunk/${sessionId}`, {
-        method: 'PUT',
-        headers: {
-          'Authorization': `Bearer ${getAccessToken()}`,
-          'Content-Range': `bytes ${startOffset}-${endOffset - 1}/${file.size}`,
-          'Content-Length': String(chunk.size)
-        },
-        body: chunk
-      })
-
-      if (!response.ok) {
-        throw new Error('Chunk upload failed')
-      }
-
-      const resData = await response.json() as { status: string; offset?: string }
-      if (resData.status === 'completed') {
-        onProgress(100)
-        break
-      }
-
-      startOffset = Number(resData.offset)
-      const percent = Math.min(99, Math.round((startOffset / file.size) * 100))
-      onProgress(percent)
-    }
+  function ownsSession() {
+    return !stopped.current && Boolean(userId) && getStoredUser()?.id === userId
   }
 
-  async function uploadFiles(filesToUpload: File[], targetFolderId: string | null, targetAccountId?: string | null) {
-    if (filesToUpload.length === 0) return
-
-    // Setup initial status
-    setUploadProgress({
-      open: true,
-      fileName: filesToUpload.length === 1 ? filesToUpload[0].name : `${filesToUpload.length} files`,
-      percent: 0,
-      status: 'uploading',
-      files: filesToUpload.map(f => ({ name: f.name, size: f.size, percent: 0, status: 'uploading' }))
-    })
-
-    // Upload files sequentially
-    for (let i = 0; i < filesToUpload.length; i++) {
-      const file = filesToUpload[i]
-      try {
-        await uploadSingleFileResumable(file, targetFolderId, (filePercent) => {
-          setUploadProgress((current) => {
-            const nextFiles = [...current.files]
-            if (nextFiles[i]) {
-              nextFiles[i] = { ...nextFiles[i], percent: filePercent, status: filePercent >= 100 ? 'done' : 'uploading' }
-            }
-            const overallPercent = Math.round(nextFiles.reduce((sum, f) => sum + f.percent, 0) / nextFiles.length)
-            return {
-              ...current,
-              percent: overallPercent,
-              files: nextFiles
-            }
-          })
-        }, undefined, targetAccountId)
-      } catch (err) {
-        console.error('File upload failed:', file.name, err)
-        setUploadProgress((current) => {
-          const nextFiles = [...current.files]
-          if (nextFiles[i]) {
-            nextFiles[i] = { ...nextFiles[i], status: 'error' }
-          }
-          return {
-            ...current,
-            status: 'partial',
-            files: nextFiles
-          }
-        })
-      }
-    }
-
-    // Dispatch global events so active pages reload their data
-    window.dispatchEvent(new Event('9drive:storage-changed'))
-    window.dispatchEvent(new Event('9drive:upload-completed'))
+  function stopUploads() {
+    stopped.current = true
+    for (const controller of operations.current.values()) controller.abort()
+    operations.current.clear()
   }
 
-  async function retryFailedUpload(fileName: string) {
-    const session = resumableSessions[fileName]
-    if (!session) return
+  function patch(id: string, fields: Partial<UploadProgressFile>) {
+    setFiles((rows) => rows.map((row) => row.id === id ? { ...row, ...fields } : row))
+  }
 
-    setUploadProgress((current) => {
-      const nextFiles = current.files.map(f => f.name === fileName ? { ...f, status: 'uploading' as const } : f)
-      return {
-        ...current,
-        status: 'uploading',
-        files: nextFiles
+  function release(id: string, controller: AbortController) {
+    if (operations.current.get(id) === controller) operations.current.delete(id)
+  }
+
+  async function applyResult(job: UploadJob, view: UploadView, signal: AbortSignal) {
+    signal.throwIfAborted()
+    const { requestId: id, size } = job.record
+    if (view.status === 'completed' || view.status === 'canceled') {
+      patch(id, {
+        status: view.status === 'completed' ? 'done' : 'canceled', percent: view.status === 'completed' ? 100 : 0,
+        hasFile: false, message: view.cleanupMessage, canRelay: false, canRecover: false,
+      })
+      jobs.current.delete(id)
+      if (view.status === 'completed') {
+        window.dispatchEvent(new Event('9drive:upload-completed'))
+        window.dispatchEvent(new Event('9drive:storage-changed'))
       }
+      await removePendingUpload(id)
+      return
+    }
+    patch(id, {
+      status: 'needs-file', percent: size ? Math.min(99, Math.floor(100 * confirmedBytes(view, size) / size)) : 0,
+      message: view.status === 'expired' ? 'Choose the original file to restart this expired session.' : 'Choose the original file to resume.',
+      hasFile: Boolean(job.file),
     })
+  }
 
+  async function run(job: UploadJob, options: { through9Drive?: boolean; recover?: boolean; checkOnly?: boolean } = {}) {
+    const { requestId: id, size } = job.record
+    if (!ownsSession() || !jobs.current.has(id) || operations.current.has(id)) return
+    const controller = new AbortController()
+    const { signal } = controller
+    operations.current.set(id, controller)
+    writer.current ??= newUploadId()
+    patch(id, { status: options.recover || options.checkOnly ? 'finalizing' : 'uploading', message: undefined, canRelay: false, canRecover: false })
     try {
-      const fileIndex = uploadProgress.files.findIndex(f => f.name === fileName)
-      await uploadSingleFileResumable(session.file, session.folderId || null, (filePercent) => {
-        setUploadProgress((current) => {
-          const nextFiles = [...current.files]
-          if (nextFiles[fileIndex]) {
-            nextFiles[fileIndex] = { ...nextFiles[fileIndex], percent: filePercent, status: filePercent >= 100 ? 'done' : 'uploading' }
-          }
-          const overallPercent = Math.round(nextFiles.reduce((sum, f) => sum + f.percent, 0) / nextFiles.length)
-          const allDone = nextFiles.every(f => f.status === 'done')
-          return {
-            ...current,
-            percent: overallPercent,
-            status: allDone ? 'done' : 'uploading',
-            files: nextFiles
-          }
-        })
-      }, session.sessionId, session.targetAccountId)
-
-      window.dispatchEvent(new Event('9drive:storage-changed'))
-      window.dispatchEvent(new Event('9drive:upload-completed'))
-    } catch (err) {
-      console.error('Retry upload failed:', fileName, err)
-      setUploadProgress((current) => {
-        const nextFiles = current.files.map(f => f.name === fileName ? { ...f, status: 'error' as const } : f)
-        return {
-          ...current,
-          status: 'partial',
-          files: nextFiles
+      let result: UploadView
+      if (options.recover) {
+        result = await recoverBrowserUpload(job.record, writer.current, signal)
+      } else if (options.checkOnly || !job.file) {
+        if (!job.record.sessionId) {
+          patch(id, { status: 'needs-file', message: 'Choose the original file to continue.' })
+          return
         }
+        result = await checkBrowserUpload(job.record, signal)
+      } else {
+        result = await transferBrowserUpload({
+          record: job.record, file: job.file, originalFile: job.originalFile === job.file,
+          writerId: writer.current, signal, through9Drive: options.through9Drive,
+          onProgress: (bytes, status = 'uploading') => {
+            if (!signal.aborted) patch(id, { status, percent: size ? Math.min(99, Math.floor(100 * bytes / size)) : 0 })
+          },
+        })
+      }
+      await applyResult(job, result, signal)
+    } catch (error) {
+      if (signal.aborted) return
+      const needsFile = error instanceof OriginalFileRequired
+      if (needsFile) job.file = undefined
+      patch(id, {
+        status: needsFile ? 'needs-file' : 'error', hasFile: Boolean(job.file),
+        message: error instanceof Error ? error.message : 'The upload was interrupted. Retry to check its status.',
+        canRelay: error instanceof DirectTransferFailed,
+        canRecover: error instanceof ApiError && error.code === 'UPLOAD_FOLDER_CHANGED' && Boolean(job.record.sessionId),
       })
+    } finally {
+      release(id, controller)
+    }
+  }
+
+  useEffect(() => {
+    const scope = new AbortController()
+    stopped.current = false
+    function onStorageChange() {
+      if (getStoredUser()?.id !== userId) stopUploads()
+    }
+    window.addEventListener('storage', onStorageChange)
+    void getPendingUploads(userId).then(async (records) => {
+      if (scope.signal.aborted || !ownsSession()) return
+      const pending = records.filter(({ requestId }) => !jobs.current.has(requestId)).sort((a, b) => a.createdAt - b.createdAt)
+      for (const record of pending) jobs.current.set(record.requestId, { record })
+      if (!pending.length) return
+      setFiles((rows) => [...pending.map((record) => progressRow({ record }, 'queued')), ...rows])
+      setOpen(true)
+      for (const record of pending) {
+        const job = jobs.current.get(record.requestId)
+        if (job && !scope.signal.aborted) await run(job, { checkOnly: true })
+      }
+    })
+    return () => {
+      scope.abort()
+      stopUploads()
+      window.removeEventListener('storage', onStorageChange)
+    }
+  }, [userId])
+
+  async function uploadFiles(selected: File[], folderId: string | null, targetAccountId: string | null = null) {
+    if (!selected.length || !ownsSession()) return
+    const batch = selected.map((file): UploadJob => ({
+      file, originalFile: file,
+      record: {
+        requestId: newUploadId(), userId, fileName: file.name, mimeType: file.type || 'application/octet-stream',
+        size: file.size, folderId: folderId || null, targetAccountId, createdAt: Date.now(), hashes: [],
+      },
+    }))
+    for (const job of batch) jobs.current.set(job.record.requestId, job)
+    setFiles((rows) => [...rows.filter((row) => row.status !== 'done' && row.status !== 'canceled'), ...batch.map((job) => progressRow(job, 'queued'))])
+    setOpen(true)
+    await Promise.all(batch.map(({ record }) => savePendingUpload(record)))
+    for (const job of batch) await run(job)
+  }
+
+  async function retryUpload(id: string, file?: File, through9Drive?: boolean) {
+    const job = jobs.current.get(id)
+    if (!job || operations.current.has(id)) return
+    if (file) job.file = file
+    patch(id, { hasFile: Boolean(job.file) })
+    await run(job, { through9Drive })
+  }
+
+  async function recoverToRoot(id: string) {
+    const job = jobs.current.get(id)
+    if (job) await run(job, { recover: true })
+  }
+
+  async function cancelUpload(id: string) {
+    const job = jobs.current.get(id)
+    if (!job || !ownsSession()) return
+    const active = operations.current.get(id)
+    active?.abort()
+    if (!job.record.startRequested && !job.record.sessionId) {
+      jobs.current.delete(id)
+      patch(id, { status: 'canceled', hasFile: false, percent: 0 })
+      await removePendingUpload(id)
+      return
+    }
+    const controller = new AbortController()
+    operations.current.set(id, controller)
+    patch(id, { status: 'canceling', message: undefined, canRelay: false, canRecover: false })
+    try {
+      const result = await cancelBrowserUpload(job.record, controller.signal)
+      await applyResult(job, result, controller.signal)
+    } catch (error) {
+      if (controller.signal.aborted) return
+      if (!job.record.sessionId && error instanceof ApiError && ([400, 404, 413].includes(error.status)
+        || error.code === 'NO_ACCOUNT_WITH_ENOUGH_SPACE' || error.code === 'UPLOAD_RECONNECT_ACCOUNT')) {
+        jobs.current.delete(id)
+        await removePendingUpload(id)
+        patch(id, { status: 'canceled', hasFile: false, percent: 0 })
+      } else {
+        patch(id, { status: 'error', message: 'Cancellation could not be confirmed. Retry cancel when you are back online.' })
+      }
+    } finally {
+      release(id, controller)
     }
   }
 
   return (
-    <UploadContext.Provider value={{ uploadProgress, setUploadProgress, uploadFiles, retryFailedUpload }}>
+    <UploadContext.Provider value={{ files, open, setOpen, uploadFiles, retryUpload, recoverToRoot, cancelUpload, stopUploads }}>
       {children}
     </UploadContext.Provider>
   )
@@ -207,8 +227,6 @@ export function UploadProvider({ children }: { children: ReactNode }) {
 
 export function useUpload() {
   const context = useContext(UploadContext)
-  if (context === undefined) {
-    throw new Error('useUpload must be used within an UploadProvider')
-  }
+  if (!context) throw new Error('useUpload requires an UploadProvider')
   return context
 }

@@ -188,6 +188,7 @@ TOKEN_ENCRYPTION_KEY="change-this-encryption-key-32bytes!"
 ACCESS_TOKEN_TTL_SECONDS=900
 REFRESH_TOKEN_TTL_DAYS=30
 MAX_UPLOAD_BYTES=5368709120
+GOOGLE_DIRECT_UPLOADS=false
 RECAPTCHA_SECRET_KEY=""
 
 # Only read by `npm run seed:google-config`, which stores them encrypted in the database.
@@ -296,6 +297,7 @@ Either way, the credentials are encrypted and stored in PostgreSQL as one global
 | `ACCESS_TOKEN_TTL_SECONDS` | Access token lifetime (default `900`). |
 | `REFRESH_TOKEN_TTL_DAYS` | Refresh token lifetime (default `30`). |
 | `MAX_UPLOAD_BYTES` | Largest allowed upload (default 5 GB). |
+| `GOOGLE_DIRECT_UPLOADS` | Set to `true` to enable direct browser uploads to Google Drive. Defaults to `false`. |
 | `RECAPTCHA_SECRET_KEY` | Optional. Turns on captcha for sign-up, together with the frontend site key. |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URI` | Only read by the seed command. The app reads the encrypted copy from the database. |
 
@@ -312,6 +314,19 @@ Either way, the credentials are encrypted and stored in PostgreSQL as one global
 Captcha only turns on when **both** `VITE_RECAPTCHA_SITE_KEY` and `RECAPTCHA_SECRET_KEY` are set.
 
 </details>
+
+### Roll out direct Google Drive uploads
+
+1. Apply the committed PostgreSQL migration with `npm run db:migrate:deploy` in `backend/`. Deploy the backend before deploying the dashboard. With the flag off, the dashboard uses 4 MiB Google Drive chunks through 9Drive.
+2. Set `GOOGLE_DIRECT_UPLOADS=true` on a test backend and restart it. Use the intended `FRONTEND_URL`, a connected Google Drive account, and HTTPS or localhost. With Docker, set the flag in the Compose `.env` file and recreate the backend container.
+3. In desktop Chrome and your phone browser, upload a file larger than 8 MiB from **All Files**. In the Network panel, confirm that file-body `PUT` requests go to Google and `/uploads/browser` only carries metadata. Check the first chunk's CORS response, verify the file appears once in the chosen folder, and compare its downloaded bytes with the original. Treat the Google session URL as a temporary write credential when collecting diagnostics.
+4. Test interruption and reload, mismatched file reselection, duplicate names, and cancellation. If the direct connection stalls, use **Retry through 9Drive** and verify that the upload continues from the provider-confirmed offset. Then enable the flag on the regular deployment. Clearing the flag routes subsequent dashboard attempts through 9Drive.
+
+The backend uses its existing Google connection to pin the storage account and destination, open the resumable session, and verify the finished object. The browser sends 8 MiB chunks to Drive with a per-upload URL. If the browser cannot read Drive's response, 9Drive can check the confirmed offset with an empty request. Google OAuth credentials stay on the backend. The dashboard shows **Finalizing** until the file is registered in PostgreSQL.
+
+Keep the dashboard open during transfer. After a reload, select the original file when prompted. The app stores pending metadata and SHA-256 block hashes in IndexedDB, and checks the uploaded prefix before resuming a reselected file. The previous tab's writer lease can take up to about two and a half minutes to expire. If Google already has the entire file, reopening the dashboard or running **Sync Drive** can finish registration. A canceled upload stays out of the catalog if its previously issued Google URL finishes late. Cleanup checks the original object on long-running backends and during **Sync Drive**. Files that changed in storage may need review.
+
+Google Drive uploads from the dashboard inherit the destination's permissions. **Copy Link** creates a 9Drive share link. Use the explicit Google sharing action to grant access through Drive itself. S3 uploads still go through the backend and need a deployment that accepts the whole request for large files. The legacy multipart, resumable and API-key upload paths remain available. For the offset protocol, see [Google Drive resumable uploads](https://developers.google.com/workspace/drive/api/guides/manage-uploads#perform_a_resumable_upload).
 
 ## Deploying to a server
 
@@ -426,6 +441,8 @@ Files         GET  /files · /files?folderId=<id> · /files?q=<search> · GET /f
 
 Uploads       POST /uploads
               POST /uploads/resumable/init · PUT /uploads/resumable/chunk/:id · GET /uploads/resumable/status/:id
+              POST /uploads/browser · POST /uploads/browser/:id/resume · POST /uploads/browser/:id/reconcile
+              PUT /uploads/browser/:id/data · DELETE /uploads/browser/:id
 
 Invites       GET /invites · POST /invites · DELETE /invites/:id
 API keys      GET /api-keys · POST /api-keys · DELETE /api-keys/:id
@@ -487,7 +504,7 @@ Vite bakes `VITE_API_URL` into the build. Rebuild the frontend, or with Docker r
 
 ## Security
 
-- Uploads stream through the backend straight to Google Drive or S3. **Nothing is stored on the server's disk.**
+- Dashboard uploads can go directly to Google Drive. Relayed and S3 uploads pass through the backend. **File bytes are never stored on the server's disk.**
 - Google tokens and S3 credentials are encrypted in PostgreSQL. App refresh tokens, API keys, preview tokens, and auth-handoff tokens are stored only as hashes.
 - CORS only allows `FRONTEND_URL`.
 - Never commit `.env` files or share `TOKEN_ENCRYPTION_KEY`, `JWT_ACCESS_SECRET`, `RECAPTCHA_SECRET_KEY`, OAuth client secrets, or raw share links you want to keep private.

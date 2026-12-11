@@ -1,4 +1,5 @@
 import { clearAuthSession, getAccessToken, getRefreshToken, setAccessToken } from '@/lib/auth'
+import { uploadRequest } from '@/lib/upload-request'
 
 const isProd = import.meta.env.PROD
 const rawApiUrl = import.meta.env.VITE_API_URL
@@ -7,11 +8,25 @@ export const API_URL = (rawApiUrl && rawApiUrl !== 'http://localhost:4000')
   : (isProd ? '/api' : 'http://localhost:4000')
 
 
-type ApiOptions = RequestInit & { skipAuth?: boolean; retry?: boolean }
+type ApiOptions = RequestInit & {
+  skipAuth?: boolean
+  retry?: boolean
+  onUploadProgress?: (loaded: number) => void
+  uploadTimeoutMs?: number
+}
 
-async function refreshAccessToken() {
-  const refreshToken = getRefreshToken()
-  if (!refreshToken) return false
+export class ApiError extends Error {
+  readonly status: number
+  readonly code: string | undefined
+
+  constructor(status: number, message: string, code?: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
+
+async function refreshAccessToken(refreshToken: string) {
   const response = await fetch(`${API_URL}/auth/refresh`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -19,25 +34,37 @@ async function refreshAccessToken() {
   })
   if (!response.ok) return false
   const data = await response.json() as { accessToken: string }
+  if (getRefreshToken() !== refreshToken) return false
   setAccessToken(data.accessToken)
   return true
 }
 
 export async function apiFetch<T>(path: string, options: ApiOptions = {}): Promise<T> {
-  const headers = new Headers(options.headers)
+  const { onUploadProgress, uploadTimeoutMs, skipAuth, retry, ...init } = options
+  init.signal?.throwIfAborted()
+  const headers = new Headers(init.headers)
   const token = getAccessToken()
-  if (!options.skipAuth && token) headers.set('Authorization', `Bearer ${token}`)
-  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
+  const refreshToken = getRefreshToken()
+  if (!skipAuth && token) headers.set('Authorization', `Bearer ${token}`)
+  if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
 
-  const response = await fetch(`${API_URL}${path}`, { ...options, headers })
-  if (response.status === 401 && options.retry !== false && !options.skipAuth && await refreshAccessToken()) {
+  const url = `${API_URL}${path}`
+  let response
+  if (onUploadProgress && init.method === 'PUT' && init.body instanceof Blob) {
+    const xhr = await uploadRequest(url, { headers, body: init.body, signal: init.signal, timeoutMs: uploadTimeoutMs, onProgress: onUploadProgress })
+    response = new Response(xhr.responseText || null, { status: xhr.status, statusText: xhr.statusText })
+  } else {
+    response = await fetch(url, { ...init, headers })
+  }
+  if (response.status === 401 && retry !== false && !skipAuth && !init.signal?.aborted && refreshToken && getRefreshToken() === refreshToken
+    && ((getAccessToken() && token !== getAccessToken()) || await refreshAccessToken(refreshToken))) {
     return apiFetch<T>(path, { ...options, retry: false })
   }
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ message: response.statusText }))
-    if (response.status === 401) clearAuthSession()
-    throw new Error(error.message ?? 'Request failed')
+    const error = await response.json().catch(() => null)
+    if (response.status === 401 && !skipAuth && !init.signal?.aborted && getRefreshToken() === refreshToken) clearAuthSession()
+    throw new ApiError(response.status, error?.message ?? (response.statusText || 'Request failed'), error?.code)
   }
 
   return response.json() as Promise<T>

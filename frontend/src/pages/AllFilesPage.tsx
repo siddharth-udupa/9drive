@@ -362,7 +362,7 @@ export function AllFilesPage() {
     setSyncingDrive(true)
     setMessage('')
     try {
-      const response = await apiFetch<{ results: { created: number; updated: number; deleted: number }[] }>('/files/sync-google', { method: 'POST', body: JSON.stringify({}) })
+      const response = await apiFetch<{ results: { created: number; updated: number; deleted: number; uploadIssues?: string[] }[] }>('/files/sync-google', { method: 'POST', body: JSON.stringify({}) })
 
       let created = 0, updated = 0, deleted = 0
       for (const res of response.results) {
@@ -372,7 +372,9 @@ export function AllFilesPage() {
       }
       const accounts = response.results.length
 
-      setMessage(`Google Drive synced. ${created} added, ${updated} updated, ${deleted} removed across ${accounts} account${accounts === 1 ? '' : 's'}.`)
+      const issues = response.results.flatMap((result) => result.uploadIssues ?? [])
+      const review = issues.length ? ` Uploads to review (${issues.length}). ${issues[0]}` : ''
+      setMessage(`Google Drive synced. ${created} added, ${updated} updated, ${deleted} removed across ${accounts} account${accounts === 1 ? '' : 's'}.${review}`)
       await loadAll()
       window.dispatchEvent(new Event('9drive:storage-changed'))
     } catch (error) {
@@ -575,17 +577,10 @@ export function AllFilesPage() {
   async function copyShareLinkDirect() {
     if (!activeFile?.id) return
     try {
-      const data = await apiFetch<{ url: string | null }>(`/files/${activeFile.id}/view-url`)
-      if (data.url) {
-        await navigator.clipboard.writeText(data.url)
-        setMessage('Google Drive link copied to clipboard!')
-        setTimeout(() => setMessage(''), 2500)
-      } else {
-        const shareData = await apiFetch<{ url: string }>(`/files/${activeFile.id}/share`, { method: 'POST' })
-        await navigator.clipboard.writeText(shareData.url)
-        setMessage('Share link copied to clipboard!')
-        setTimeout(() => setMessage(''), 2500)
-      }
+      const data = await apiFetch<{ url: string }>(`/files/${activeFile.id}/share`, { method: 'POST' })
+      await navigator.clipboard.writeText(data.url)
+      setMessage('Share link copied to clipboard!')
+      setTimeout(() => setMessage(''), 2500)
     } catch (err: any) {
       setMessage('Failed to copy link: ' + (err.message || err))
       setTimeout(() => setMessage(''), 2500)

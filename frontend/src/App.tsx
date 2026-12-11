@@ -16,13 +16,11 @@ import { PublicFilePage } from '@/pages/PublicFilePage'
 import { ApiManagementPage } from '@/pages/ApiManagementPage'
 import { TrashPage } from '@/pages/TrashPage'
 import { ActivityLogPage } from '@/pages/ActivityLogPage'
-import { UploadProvider } from '@/context/UploadContext'
 
 
 function App() {
   return (
-    <UploadProvider>
-      <Routes>
+    <Routes>
       <Route path="login" element={<LoginPage />} />
       <Route path="register" element={<RegisterPage />} />
       <Route path="google-auth" element={<GoogleAuthPage />} />
@@ -45,8 +43,7 @@ function App() {
         </Route>
       </Route>
       <Route path="*" element={<Navigate to="/all-files" replace />} />
-      </Routes>
-    </UploadProvider>
+    </Routes>
   )
 }
 
