@@ -15,9 +15,15 @@ import { apiKeyRouter } from './modules/api-keys/api-key.routes.js'
 import { publicApiRouter } from './modules/public-api/public-api.routes.js'
 import { auditLogRouter } from './modules/audit-logs/audit-log.routes.js'
 import { systemRouter } from './modules/system/system.routes.js'
+import { davConfig, webdavRouter } from './modules/webdav/webdav.routes.js'
 
 export const app = express()
 app.set('trust proxy', true)
+
+// Handle DAV before CORS consumes OPTIONS or JSON middleware reads the body.
+if (process.env.VERCEL === '1' && process.env.WEBDAV_CONFIG) {
+  app.use('/dav/camera', webdavRouter(davConfig.parse(JSON.parse(process.env.WEBDAV_CONFIG)), true))
+}
 
 const allowedOrigins = env.FRONTEND_URL.split(',')
   .map((value) => value.trim().replace(/\/+$/, ''))

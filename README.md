@@ -333,6 +333,25 @@ Keep the dashboard open during transfer. After a reload, select the original fil
 
 Google Drive uploads inherit the destination's permissions. **Copy Link** creates a 9Drive share link. Use the explicit Google sharing action to grant access through Drive itself. Review existing Drive permissions on files uploaded through older versions of the API, which could grant public editing by default. S3 uploads still go through the backend and need a deployment that accepts the whole request for large files. The legacy multipart, resumable and API-key upload paths remain available. For the offset protocol, see [Google Drive resumable uploads](https://developers.google.com/workspace/drive/api/guides/manage-uploads#perform_a_resumable_upload).
 
+### Camera backup with FolderSync
+
+The optional HTTPS listener exposes one flat collection at `/dav/camera/`. It accepts authenticated OPTIONS, HEAD, PROPFIND (depth 0 or 1) and complete, known-length PUT requests. It streams directly to a private Google folder, checks Drive's SHA-256 and records the photo in 9Drive before acknowledging the PUT. A retry uses the same reserved Drive ID. Identical bytes succeed, different content conflicts, and a concurrent writer receives 423. After an interruption retry the whole file. A crashed writer's lease expires after 15 minutes.
+
+Start with a new, private, top-level test folder in 9Drive backed by its own folder under Google's `9drive` directory. Keep the local configuration outside the repository. The listener reads `server.key`, `server.crt` (with the LAN IP in its subject alternative names) and `laptop.json` from one private directory. After building the backend, run `npm run start:webdav -- <private-ip> <directory>` in `backend/` with the intended backend environment. The listener binds only that address on port 8443. Use a DHCP reservation for ongoing use.
+
+| JSON field | Value |
+| --- | --- |
+| `userId`, `accountId`, `folderId` | 9Drive owner, connected Google account and folder IDs |
+| `name`, `providerFolderId`, `rootId` | Exact folder name, Google folder ID and parent Google `9drive` folder ID |
+| `username`, `passwordHash` | Endpoint-specific login and lowercase hex SHA-256 of a random 32-byte base64url app password, hashed as typed |
+
+Rotate the password hash and restart the listener to revoke access. On Vercel the optional `WEBDAV_CONFIG` environment variable accepts the same JSON with independent credentials. Verify both deployments use the same database, owner, account and folder before switching. Test PROPFIND and PUT through the deployed URL. Hosted PUTs are capped at 4 MiB or `MAX_UPLOAD_BYTES`, whichever is smaller. The laptop uses `MAX_UPLOAD_BYTES`.
+
+1. Create a [WebDAV account](https://foldersync.io/docs/help/fileprotocols/) in FolderSync with the hostname, HTTPS port and path entered separately. Import the public CA for the LAN endpoint. Keep certificate verification enabled.
+2. Configure a [FolderPair V2](https://foldersync.io/docs/help/v2/folderpairsettings/) **To right folder**, from the Android test folder to the WebDAV root. Skip conflicts and overwrites. Disable sync deletions, moving files, temporary filenames, subfolders and automatic sync during testing.
+3. Include extensions `jpg`, `jpeg`, `png`, `webp`, `heic`, `heif`, `avif`, `dng`. **Exclude** hidden files and files modified at or before the cutoff. For hosted sync also exclude files larger than 4,194,304 bytes. FolderSync combines include rules with OR, so adding a second include rule for recent files could admit old photos. [Filter rules](https://foldersync.io/docs/help/v2/filters/)
+4. Run Analyze and verify exactly the new synthetic images qualify. Confirm a retry creates one private copy. After a successful phone test, use fresh credentials, a verified Camera destination and one new activation cutoff for both Camera pairs. The cutoff uses Android modification time, so later edits can qualify. Repeat Analyze before enabling a [15-minute Wi-Fi schedule](https://foldersync.io/docs/help/v2/scheduling/) and Instant sync. Disable both on the previous pair before switching.
+
 ## Deploying to a server
 
 <details>

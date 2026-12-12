@@ -31,7 +31,7 @@ export async function syncGoogleAppFolderFiles(accountId: string, userId: string
     const { data } = await drive.files.list({ q, spaces: 'drive', fields: 'nextPageToken,files(id,name,mimeType,size,parents)', pageSize: 1000, pageToken })
     const managed = await prisma.uploadSession.findMany({
       where: { userId, expectedProviderFileId: { in: (data.files ?? []).flatMap((file) => file.id ? [file.id] : []) } },
-      select: { id: true, expectedProviderFileId: true, targetConnectedAccountId: true, status: true },
+      select: { id: true, expectedProviderFileId: true, targetConnectedAccountId: true, status: true, transport: true },
     })
     const managedById = new Map(managed.map((session) => [session.expectedProviderFileId, session]))
 
@@ -42,6 +42,8 @@ export async function syncGoogleAppFolderFiles(accountId: string, userId: string
       const existing = existingByProviderId.get(file.id)
       if (session && session.targetConnectedAccountId !== account.id) continue
       if (session && session.status !== 'completed') {
+        // A repeated DAV PUT verifies the original bytes before registration.
+        if (session.transport === 'webdav') continue
         try {
           const result = await reconcileBrowserUpload({ userId, sessionId: session.id }, true)
           if (result.status === 'completed' && !existing) created += 1

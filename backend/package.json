@@ -7,6 +7,7 @@
     "postinstall": "prisma generate",
     "build": "prisma generate && tsc",
     "start": "node dist/server.js",
+    "start:webdav": "node dist/scripts/webdav.js",
     "start:deploy": "npm run db:migrate:deploy && node dist/server.js",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
