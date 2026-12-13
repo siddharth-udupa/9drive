@@ -3,10 +3,49 @@ import { getPendingUpload, savePendingUpload, type PendingUpload } from '@/lib/b
 import { uploadRequest } from '@/lib/upload-request'
 
 const mib = 1024 * 1024
-const directChunkSize = 8 * mib
+const maxDirectChunkSize = 16 * mib
 const relayChunkSize = 4 * mib
 const hashBlockSize = 4 * mib
 const chunkTimeoutMs = 105_000
+
+// Learn from earlier files in the same selection so a slow connection doesn't
+// have to time out once per photo. Keep non-final chunks aligned to 256 KiB.
+export class DirectChunkSizer {
+  size = maxDirectChunkSize
+
+  observe(chunkSize: number, sent: number, confirmed: number, elapsedMs: number) {
+    if (chunkSize !== this.size) return // Another transfer already adjusted the limit.
+    if (confirmed < sent || elapsedMs > chunkTimeoutMs / 2) {
+      const limit = confirmed < sent ? this.size / 4 : this.size / 2
+      this.size = Math.max(256 * 1024, limit)
+    } else if (sent === this.size && elapsedMs < 10_000) {
+      this.size = Math.min(maxDirectChunkSize, this.size * 2)
+    }
+  }
+}
+
+// Share the two slots across batches. A manual retry gets the next available slot.
+export function createUploadQueue() {
+  const waiting: (() => void)[] = []
+  let active = 0
+  return async (run: () => Promise<void>, priority = false) => {
+    if (active >= 2) {
+      await new Promise<void>((resolve) => {
+        if (priority) waiting.unshift(resolve)
+        else waiting.push(resolve)
+      })
+    } else {
+      active += 1
+    }
+    try {
+      await run()
+    } finally {
+      const next = waiting.shift()
+      if (next) next()
+      else active -= 1
+    }
+  }
+}
 
 type Transport = 'direct' | 'relay'
 export type UploadView = {
@@ -53,21 +92,24 @@ async function startUpload(record: PendingUpload, signal: AbortSignal) {
   signal.throwIfAborted()
   record.startRequested = true
   await savePendingUpload(record)
-  const view = await apiFetch<UploadView>('/uploads/browser', {
+  const view = await retryMetadata(signal, () => apiFetch<UploadView>('/uploads/browser', {
     method: 'POST', signal, cache: 'no-store',
     body: JSON.stringify({
       requestId: record.requestId, fileName: record.fileName, mimeType: record.mimeType,
       sizeBytes: String(record.size), folderId: record.folderId, targetAccountId: record.targetAccountId,
     }),
-  })
+  }))
   record.sessionId = view.sessionId
   signal.throwIfAborted()
   await savePendingUpload(record)
   return view
 }
 
-export function checkBrowserUpload(record: PendingUpload, signal: AbortSignal) {
-  return apiFetch<UploadView>(`${sessionPath(record)}/reconcile`, { method: 'POST', signal, cache: 'no-store' })
+export function checkBrowserUpload(record: PendingUpload, signal: AbortSignal, expectFinal = false) {
+  return retryMetadata(signal, () => apiFetch<UploadView>(`${sessionPath(record)}/reconcile`, {
+    method: 'POST', signal, cache: 'no-store',
+    body: expectFinal ? JSON.stringify({ complete: true }) : undefined,
+  }), expectFinal)
 }
 
 export async function cancelBrowserUpload(record: PendingUpload, signal: AbortSignal) {
@@ -98,10 +140,13 @@ function isTransient(error: unknown) {
   return !(error instanceof ApiError) || error.status >= 500 || error.status === 408 || error.status === 429 || error.code === 'UPLOAD_BUSY'
 }
 
-async function checkWithRetry(record: PendingUpload, signal: AbortSignal, expectFinal = false) {
+// Only replay idempotent operations. Interrupted data PUTs must first be
+// reconciled against the provider, even if the browser sent the entire body.
+async function retryMetadata(signal: AbortSignal, request: () => Promise<UploadView>, expectFinal = false) {
   for (let attempt = 0; ; attempt += 1) {
+    signal.throwIfAborted()
     try {
-      const status = await checkBrowserUpload(record, signal)
+      const status = await request()
       if (!expectFinal || settled(status) || status.status === 'expired' || attempt >= 3) return status
     } catch (error) {
       signal.throwIfAborted()
@@ -172,13 +217,14 @@ type TransferOptions = {
   writerId: string
   signal: AbortSignal
   through9Drive?: boolean
+  directChunks?: DirectChunkSizer
   onProgress: (bytes: number, stage?: 'uploading' | 'finalizing' | 'verifying') => void
 }
 
 async function resumeUpload(record: PendingUpload, writerId: string, signal: AbortSignal, options: { transport?: Transport; renew?: boolean; recoverToRoot?: boolean } = {}) {
-  return apiFetch<UploadView>(`${sessionPath(record)}/resume`, {
+  return retryMetadata(signal, () => apiFetch<UploadView>(`${sessionPath(record)}/resume`, {
     method: 'POST', signal, cache: 'no-store', body: JSON.stringify({ writerId, ...options }),
-  })
+  }))
 }
 
 export function recoverBrowserUpload(record: PendingUpload, writerId: string, signal: AbortSignal) {
@@ -206,7 +252,7 @@ async function transferS3(options: TransferOptions) {
       throw new Error('This server rejected the S3 upload size. Use a backend deployment that accepts the whole file.')
     }
     if (!isTransient(error)) throw error
-    const view = await checkWithRetry(options.record, options.signal, true)
+    const view = await checkBrowserUpload(options.record, options.signal, true)
     if (settled(view)) return view
     throw new Error('S3 has no confirmed file yet. Retry to send the file again.')
   }
@@ -249,7 +295,7 @@ export async function transferBrowserUpload(options: TransferOptions) {
   }
 
   let offset = await verifyPosition(grant)
-  let directSize = directChunkSize
+  const directChunks = options.directChunks ?? new DirectChunkSizer()
   let noProgress = 0
   let restarted = false
   for (;;) {
@@ -257,7 +303,9 @@ export async function transferBrowserUpload(options: TransferOptions) {
     const renewed = await renewIfNeeded()
     if (renewed) return renewed
     const direct = grant.transport === 'direct'
-    const end = Math.min(file.size, offset + (direct ? directSize : relayChunkSize))
+    const chunkSize = direct ? directChunks.size : relayChunkSize
+    const end = Math.min(file.size, offset + chunkSize)
+    let elapsedMs = 0
     let status: UploadView | undefined
     let nextOffset: number | null = null
     let expectFinal = offset === file.size
@@ -267,6 +315,7 @@ export async function transferBrowserUpload(options: TransferOptions) {
       onProgress(offset)
       const range = `bytes ${offset}-${end - 1}/${file.size}`
       const chunk = file.slice(offset, end, 'application/octet-stream')
+      const startedAt = performance.now()
       try {
         if (direct) {
           const xhr = await uploadRequest(directUrl(grant), {
@@ -284,13 +333,14 @@ export async function transferBrowserUpload(options: TransferOptions) {
         if (error instanceof DirectTransferFailed || (!direct && !isTransient(error)
           && (!(error instanceof ApiError) || error.code !== 'UPLOAD_OFFSET_CHANGED'))) throw error
       }
+      elapsedMs = performance.now() - startedAt
     }
 
     if (expectFinal) onProgress(file.size, 'finalizing')
     if (!status && (nextOffset === null || nextOffset <= offset || nextOffset > end || nextOffset === file.size)) {
-      status = await checkWithRetry(record, signal, expectFinal)
+      status = await checkBrowserUpload(record, signal, expectFinal)
     }
-    if (status && settled(status)) return status
+    if (status?.status === 'canceled') return status
     if (status?.status === 'expired') {
       if (restarted) throw new Error('The Google Drive session expired again. Retry to start a fresh session.')
       grant = await resumeUpload(record, writerId, signal, resumeOptions)
@@ -303,13 +353,14 @@ export async function transferBrowserUpload(options: TransferOptions) {
     }
 
     const confirmed = status ? confirmedBytes(status, file.size) : nextOffset!
+    if (direct && end > offset) directChunks.observe(chunkSize, end - offset, confirmed - offset, elapsedMs)
+    if (status?.status === 'completed') return status
     if (confirmed < offset || confirmed > end) throw new Error('Google Drive reported a different position. Retry to check the confirmed bytes.')
     if (confirmed === offset) {
       if (noProgress >= 2) {
         if (direct && offset < file.size) throw new DirectTransferFailed('Google Drive confirmed no new bytes. Retry here or send the remaining bytes through 9Drive.')
         throw new Error('Storage has not confirmed the upload yet. Retry to check the status.')
       }
-      if (direct) directSize = Math.max(256 * 1024, directSize / 4)
       await pause(noProgress, signal)
       noProgress += 1
     } else {

@@ -2,10 +2,10 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { ApiError } from '@/lib/api'
 import { getStoredUser } from '@/lib/auth'
 import {
-  cancelBrowserUpload, checkBrowserUpload, confirmedBytes, DirectTransferFailed, newUploadId,
+  cancelBrowserUpload, checkBrowserUpload, confirmedBytes, createUploadQueue, DirectChunkSizer, DirectTransferFailed, newUploadId,
   OriginalFileRequired, recoverBrowserUpload, transferBrowserUpload, type UploadView,
 } from '@/lib/browser-upload'
-import { getPendingUploads, removePendingUpload, savePendingUpload, type PendingUpload } from '@/lib/browser-upload-storage'
+import { getPendingUploads, removePendingUpload, savePendingUploads, type PendingUpload } from '@/lib/browser-upload-storage'
 
 type FileStatus = 'queued' | 'uploading' | 'verifying' | 'finalizing' | 'needs-file' | 'error' | 'done' | 'canceling' | 'canceled'
 
@@ -21,7 +21,8 @@ export type UploadProgressFile = {
   canRecover?: boolean
 }
 
-type UploadJob = { record: PendingUpload; file?: File; originalFile?: File }
+type UploadJob = { record: PendingUpload; file?: File; originalFile?: File; directChunks?: DirectChunkSizer }
+type RunOptions = { through9Drive?: boolean; recover?: boolean; checkOnly?: boolean }
 type UploadContextValue = {
   files: UploadProgressFile[]
   open: boolean
@@ -44,6 +45,8 @@ export function UploadProvider({ userId, children }: { userId: string; children:
   const [open, setOpen] = useState(false)
   const jobs = useRef(new Map<string, UploadJob>())
   const operations = useRef(new Map<string, AbortController>())
+  const [enqueue] = useState(createUploadQueue)
+  const refreshTimer = useRef<number | undefined>(undefined)
   const writer = useRef<string | null>(null)
   const stopped = useRef(false)
 
@@ -53,8 +56,18 @@ export function UploadProvider({ userId, children }: { userId: string; children:
 
   function stopUploads() {
     stopped.current = true
+    window.clearTimeout(refreshTimer.current)
+    refreshTimer.current = undefined
     for (const controller of operations.current.values()) controller.abort()
     operations.current.clear()
+  }
+
+  function refreshDashboard() {
+    window.clearTimeout(refreshTimer.current)
+    refreshTimer.current = undefined
+    if (!ownsSession()) return
+    window.dispatchEvent(new Event('9drive:upload-completed'))
+    window.dispatchEvent(new Event('9drive:storage-changed'))
   }
 
   function patch(id: string, fields: Partial<UploadProgressFile>) {
@@ -63,6 +76,7 @@ export function UploadProvider({ userId, children }: { userId: string; children:
 
   function release(id: string, controller: AbortController) {
     if (operations.current.get(id) === controller) operations.current.delete(id)
+    if (!operations.current.size && refreshTimer.current !== undefined) refreshDashboard()
   }
 
   async function applyResult(job: UploadJob, view: UploadView, signal: AbortSignal) {
@@ -74,9 +88,8 @@ export function UploadProvider({ userId, children }: { userId: string; children:
         hasFile: false, message: view.cleanupMessage, canRelay: false, canRecover: false,
       })
       jobs.current.delete(id)
-      if (view.status === 'completed') {
-        window.dispatchEvent(new Event('9drive:upload-completed'))
-        window.dispatchEvent(new Event('9drive:storage-changed'))
+      if (view.status === 'completed' && refreshTimer.current === undefined) {
+        refreshTimer.current = window.setTimeout(refreshDashboard, 5_000)
       }
       await removePendingUpload(id)
       return
@@ -88,12 +101,24 @@ export function UploadProvider({ userId, children }: { userId: string; children:
     })
   }
 
-  async function run(job: UploadJob, options: { through9Drive?: boolean; recover?: boolean; checkOnly?: boolean } = {}) {
-    const { requestId: id, size } = job.record
+  async function run(job: UploadJob, options: RunOptions = {}) {
+    const id = job.record.requestId
     if (!ownsSession() || !jobs.current.has(id) || operations.current.has(id)) return
     const controller = new AbortController()
-    const { signal } = controller
     operations.current.set(id, controller)
+    const retry = Boolean(job.record.startRequested && !options.checkOnly)
+    if (retry) patch(id, { status: 'queued', message: undefined })
+    try {
+      await enqueue(async () => {
+        if (!controller.signal.aborted && ownsSession()) await execute(job, options, controller.signal)
+      }, retry)
+    } finally {
+      release(id, controller)
+    }
+  }
+
+  async function execute(job: UploadJob, options: RunOptions, signal: AbortSignal) {
+    const { requestId: id, size } = job.record
     writer.current ??= newUploadId()
     patch(id, { status: options.recover || options.checkOnly ? 'finalizing' : 'uploading', message: undefined, canRelay: false, canRecover: false })
     try {
@@ -109,7 +134,7 @@ export function UploadProvider({ userId, children }: { userId: string; children:
       } else {
         result = await transferBrowserUpload({
           record: job.record, file: job.file, originalFile: job.originalFile === job.file,
-          writerId: writer.current, signal, through9Drive: options.through9Drive,
+          writerId: writer.current, signal, through9Drive: options.through9Drive, directChunks: job.directChunks,
           onProgress: (bytes, status = 'uploading') => {
             if (!signal.aborted) patch(id, { status, percent: size ? Math.min(99, Math.floor(100 * bytes / size)) : 0 })
           },
@@ -126,8 +151,6 @@ export function UploadProvider({ userId, children }: { userId: string; children:
         canRelay: error instanceof DirectTransferFailed,
         canRecover: error instanceof ApiError && error.code === 'UPLOAD_FOLDER_CHANGED' && Boolean(job.record.sessionId),
       })
-    } finally {
-      release(id, controller)
     }
   }
 
@@ -159,8 +182,9 @@ export function UploadProvider({ userId, children }: { userId: string; children:
 
   async function uploadFiles(selected: File[], folderId: string | null, targetAccountId: string | null = null) {
     if (!selected.length || !ownsSession()) return
+    const directChunks = new DirectChunkSizer()
     const batch = selected.map((file): UploadJob => ({
-      file, originalFile: file,
+      file, originalFile: file, directChunks,
       record: {
         requestId: newUploadId(), userId, fileName: file.name, mimeType: file.type || 'application/octet-stream',
         size: file.size, folderId: folderId || null, targetAccountId, createdAt: Date.now(), hashes: [],
@@ -169,8 +193,8 @@ export function UploadProvider({ userId, children }: { userId: string; children:
     for (const job of batch) jobs.current.set(job.record.requestId, job)
     setFiles((rows) => [...rows.filter((row) => row.status !== 'done' && row.status !== 'canceled'), ...batch.map((job) => progressRow(job, 'queued'))])
     setOpen(true)
-    await Promise.all(batch.map(({ record }) => savePendingUpload(record)))
-    for (const job of batch) await run(job)
+    await savePendingUploads(batch.map(({ record }) => record))
+    await Promise.all(batch.map((job) => run(job)))
   }
 
   async function retryUpload(id: string, file?: File, through9Drive?: boolean) {

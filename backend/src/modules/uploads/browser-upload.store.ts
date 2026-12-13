@@ -202,6 +202,14 @@ export async function recordUploadedFile(session: BrowserSession, verified: Veri
 
     const identity = { userId: current.userId, connectedAccountId: account.id, provider: account.provider, providerFileId: current.expectedProviderFileId }
     const existing = await db.file.findFirst({ where: identity })
+    if (current.transport === 'webdav') {
+      // A dashboard upload may have claimed the name while this PUT was in flight.
+      if (!folder || folder.connectedAccountId !== account.id || folder.providerFolderId !== current.providerParentId) throw folderChanged()
+      if (existing || await db.file.findFirst({
+        where: { userId: current.userId, folderId: folder.id, name: verified.name, status: 'active' },
+        select: { id: true },
+      })) throw new UploadError(409, 'DAV_CONFLICT', 'The destination already exists.')
+    }
     const file = existing ?? await db.file.create({
       data: {
         ...identity, folderId: current.folderId, sizeBytes: current.sizeBytes,

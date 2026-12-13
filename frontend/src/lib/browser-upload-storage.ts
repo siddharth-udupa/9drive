@@ -62,7 +62,13 @@ export async function getPendingUpload(id: string): Promise<PendingUpload | unde
 }
 
 export function savePendingUpload(upload: PendingUpload) {
-  return write((store) => store.put(upload))
+  return savePendingUploads([upload])
+}
+
+export function savePendingUploads(uploads: PendingUpload[]) {
+  return write((store) => {
+    for (const upload of uploads) store.put(upload)
+  })
 }
 
 export function removePendingUpload(id: string) {

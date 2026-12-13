@@ -7,6 +7,7 @@ import { folderChanged, googleOffset, googleUploadUri, UploadError } from './bro
 export const uploadMarker = '9driveUploadId'
 export const objectFields = 'id,name,mimeType,size,trashed,parents,appProperties,md5Checksum,createdTime,modifiedTime'
 export const googleRequestOptions = { timeout: 15_000 }
+export const uploadMetadataOptions = { timeout: 30_000 }
 
 type GoogleErrorData = { error?: string | { errors?: { reason?: string }[] } }
 
@@ -71,7 +72,7 @@ export async function readDriveUpload(drive: drive_v3.Drive, fileId: string) {
 }
 
 export async function readDriveUploadDetails(drive: drive_v3.Drive, fileId: string) {
-  const result = await googleUploadRequest(() => drive.files.get({ fileId, fields: objectFields }, googleRequestOptions), 'object')
+  const result = await googleUploadRequest(() => drive.files.get({ fileId, fields: objectFields }, uploadMetadataOptions), 'object')
   if (!result) return null
   const headers = result.headers as Headers | Record<string, string | string[] | undefined>
   const etag = typeof headers.get === 'function' ? headers.get('etag') : (headers as Record<string, string | string[] | undefined>).etag

@@ -207,6 +207,13 @@ VITE_RECAPTCHA_SITE_KEY=
 
 Then run `npm run prisma:migrate` in `backend/` and start both dev servers as shown above.
 
+To switch an existing local backend to another PostgreSQL database, update
+`DATABASE_URL` in `backend/.env` and restart `npm run dev`. If your shell exports
+`DATABASE_URL`, unset it before restarting so the backend reads the file. Each
+database needs its own schema and contains its own user accounts. Run
+`npm run db:migrate:deploy` from `backend/` to apply the committed migrations to
+the selected database.
+
 </details>
 
 ### Migrating an existing MySQL install to PostgreSQL
@@ -324,14 +331,35 @@ Captcha only turns on when **both** `VITE_RECAPTCHA_SITE_KEY` and `RECAPTCHA_SEC
 
 1. Apply the committed PostgreSQL migration with `npm run db:migrate:deploy` in `backend/`. Deploy the backend before deploying the dashboard. With the flag off, the dashboard uses 4 MiB Google Drive chunks through 9Drive.
 2. Set `GOOGLE_DIRECT_UPLOADS=true` on a test backend and restart it. Use the intended `FRONTEND_URL`, a connected Google Drive account, and HTTPS or localhost. With Docker, set the flag in the Compose `.env` file and recreate the backend container.
-3. In desktop Chrome and your phone browser, upload a file larger than 8 MiB from **All Files**. In the Network panel, confirm that file-body `PUT` requests go to Google and `/uploads/browser` only carries metadata. Check the first chunk's CORS response, verify the file appears once in the chosen folder, and compare its downloaded bytes with the original. Treat the Google session URL as a temporary write credential when collecting diagnostics.
+3. In desktop Chrome and your phone browser, upload a file larger than 16 MiB from **All Files**. In the Network panel, confirm that file-body `PUT` requests go to Google and `/uploads/browser` only carries metadata. Check the first chunk's CORS response, verify the file appears once in the chosen folder, and compare its downloaded bytes with the original. Treat the Google session URL as a temporary write credential when collecting diagnostics.
 4. Test interruption and reload, mismatched file reselection, duplicate names, and cancellation. If the direct connection stalls, use **Retry through 9Drive** and verify that the upload continues from the provider-confirmed offset. Then enable the flag on the regular deployment. Clearing the flag routes subsequent dashboard attempts through 9Drive.
 
-The backend uses its existing Google connection to pin the storage account and destination, open the resumable session, and verify the finished object. The browser sends 8 MiB chunks to Drive with a per-upload URL. If the browser cannot read Drive's response, 9Drive can check the confirmed offset with an empty request. Google OAuth credentials stay on the backend. The dashboard shows **Finalizing** until the file is registered in PostgreSQL.
+The dashboard processes up to two files at once. Direct uploads start with chunks of up to 16 MiB, so most photos need one request for the file data. Slow or interrupted transfers reduce the chunk size for the rest of the selection, and fast transfers can increase it again. The dashboard retries temporary setup and verification failures up to three times.
+
+The backend uses its existing Google connection to pin the storage account and destination, open the resumable session, and verify the finished object. If the browser cannot read Drive's response, 9Drive checks the confirmed offset before resuming. Google OAuth credentials stay on the backend. The dashboard shows **Finalizing** until the file is registered in PostgreSQL.
 
 Keep the dashboard open during transfer. After a reload, select the original file when prompted. The app stores pending metadata and SHA-256 block hashes in IndexedDB, and checks the uploaded prefix before resuming a reselected file. The previous tab's writer lease can take up to about two and a half minutes to expire. If Google already has the entire file, reopening the dashboard or running **Sync Drive** can finish registration. A canceled upload stays out of the catalog if its previously issued Google URL finishes late. Cleanup checks the original object on long-running backends and during **Sync Drive**. Files that changed in storage may need review.
 
 Google Drive uploads inherit the destination's permissions. **Copy Link** creates a 9Drive share link. Use the explicit Google sharing action to grant access through Drive itself. Review existing Drive permissions on files uploaded through older versions of the API, which could grant public editing by default. S3 uploads still go through the backend and need a deployment that accepts the whole request for large files. The legacy multipart, resumable and API-key upload paths remain available. For the offset protocol, see [Google Drive resumable uploads](https://developers.google.com/workspace/drive/api/guides/manage-uploads#perform_a_resumable_upload).
+
+### Camera backup with FolderSync
+
+The optional HTTPS listener exposes one flat collection at `/dav/camera/`. It accepts authenticated OPTIONS, HEAD, PROPFIND (depth 0 or 1) and complete, known-length PUT requests. It streams directly to a private Google folder, checks Drive's SHA-256 and records the photo in 9Drive before acknowledging the PUT. A retry uses the same reserved Drive ID. Identical bytes succeed, different content conflicts, and a concurrent writer receives 423. After an interruption retry the whole file. A crashed writer's lease expires after 15 minutes.
+
+Start with a new, private, top-level test folder in 9Drive backed by its own folder under Google's `9drive` directory. Keep the local configuration outside the repository. The listener reads `server.key`, `server.crt` (with the LAN IP in its subject alternative names) and `laptop.json` from one private directory. After building the backend, run `npm run start:webdav -- <private-ip> <directory>` in `backend/` with the intended backend environment. The listener binds only that address on port 8443. Use a DHCP reservation for ongoing use.
+
+| JSON field | Value |
+| --- | --- |
+| `userId`, `accountId`, `folderId` | 9Drive owner, connected Google account and folder IDs |
+| `name`, `providerFolderId`, `rootId` | Exact folder name, Google folder ID and parent Google `9drive` folder ID |
+| `username`, `passwordHash` | Endpoint-specific login and lowercase hex SHA-256 of a random 32-byte base64url app password, hashed as typed |
+
+Rotate the password hash and restart the listener to revoke access. On Vercel the optional `WEBDAV_CONFIG` environment variable accepts the same JSON with independent credentials. Verify both deployments use the same database, owner, account and folder before switching. Test PROPFIND and PUT through the deployed URL. Hosted PUTs are capped at 4 MiB or `MAX_UPLOAD_BYTES`, whichever is smaller. The laptop uses `MAX_UPLOAD_BYTES`.
+
+1. Create a [WebDAV account](https://foldersync.io/docs/help/fileprotocols/) in FolderSync with the hostname, HTTPS port and path entered separately. Import the public CA for the LAN endpoint. Keep certificate verification enabled.
+2. Configure a [FolderPair V2](https://foldersync.io/docs/help/v2/folderpairsettings/) **To right folder**, from the Android test folder to the WebDAV root. Skip conflicts and overwrites. Disable sync deletions, moving files, temporary filenames, subfolders and automatic sync during testing.
+3. Include extensions `jpg`, `jpeg`, `png`, `webp`, `heic`, `heif`, `avif`, `dng`. **Exclude** hidden files and files modified at or before the cutoff. For hosted sync also exclude files larger than 4,194,304 bytes. FolderSync combines include rules with OR, so adding a second include rule for recent files could admit old photos. [Filter rules](https://foldersync.io/docs/help/v2/filters/)
+4. Run Analyze and verify exactly the new synthetic images qualify. Confirm a retry creates one private copy. After a successful phone test, use fresh credentials, a verified Camera destination and one new activation cutoff for both Camera pairs. The cutoff uses Android modification time, so later edits can qualify. Repeat Analyze before enabling a [15-minute Wi-Fi schedule](https://foldersync.io/docs/help/v2/scheduling/) and Instant sync. Disable both on the previous pair before switching.
 
 ## Deploying to a server
 
