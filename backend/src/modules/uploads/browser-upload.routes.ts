@@ -48,7 +48,8 @@ browserUploadRouter.post('/:id/resume', async (req, res) => {
 })
 
 browserUploadRouter.post('/:id/reconcile', async (req, res) => {
-  return res.json(await reconcileBrowserUpload(key(req)))
+  const { complete } = z.object({ complete: z.boolean().optional() }).parse(req.body ?? {})
+  return res.json(await reconcileBrowserUpload(key(req), complete))
 })
 
 browserUploadRouter.put('/:id/data', async (req, res) => {

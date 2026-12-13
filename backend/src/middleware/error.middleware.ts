@@ -74,6 +74,8 @@ export function errorMiddleware(error: unknown, _req: Request, res: Response, ne
   }
 
   if (error instanceof PrismaClientInitializationError) {
+    const code = error.errorCode
+    console.error('[database] Prisma initialization failed', code && /^P\d{4}$/.test(code) ? code : 'UNKNOWN')
     return send(res, 503, 'DATABASE_UNAVAILABLE', 'Database is currently unavailable. Please try again later.')
   }
 

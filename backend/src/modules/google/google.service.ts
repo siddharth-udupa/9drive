@@ -72,25 +72,25 @@ function escapeDriveQueryValue(value: string) {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
 }
 
-export async function ensureGoogleAppFolder(account: ConnectedAccount, client?: drive_v3.Drive) {
+export async function ensureGoogleAppFolder(account: ConnectedAccount, client?: drive_v3.Drive, lookupTimeout = 10_000) {
   const drive = client ?? google.drive({ version: 'v3', auth: await getAuthedGoogleClient(account) })
   const queryName = escapeDriveQueryValue(appFolderName)
   const options = { timeout: 10_000 }
-  const findFolder = async () => (await drive.files.list({
+  const findFolder = async (timeout: number) => (await drive.files.list({
     q: `name = '${queryName}' and mimeType = '${googleDriveFolderMimeType}' and 'root' in parents and trashed = false`,
     spaces: 'drive',
     fields: 'files(id)',
     orderBy: 'createdTime',
     pageSize: 1,
-  }, options)).data.files?.[0]?.id
+  }, { timeout })).data.files?.[0]?.id
 
-  const existing = await findFolder()
+  const existing = await findFolder(lookupTimeout)
   if (existing) return existing
 
   // Serialize first-time creation across web, API and sync requests.
   return prisma.$transaction(async (db) => {
     await db.$queryRaw`SELECT id FROM connected_accounts WHERE id = ${account.id} FOR NO KEY UPDATE`
-    const folderId = await findFolder() ?? (await drive.files.create({
+    const folderId = await findFolder(options.timeout) ?? (await drive.files.create({
       requestBody: { name: appFolderName, mimeType: googleDriveFolderMimeType, parents: ['root'] },
       fields: 'id',
     }, options)).data.id

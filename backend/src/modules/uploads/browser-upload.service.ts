@@ -10,7 +10,7 @@ import { buildS3ObjectKey, createS3Client, getS3ConfigForAccount, syncS3Quota, u
 import {
   browserGoogleClient, driveUploadMetadata, googleRequestOptions, googleUploadRequest, matchesDriveUpload,
   openDriveSession, probeDriveSession, readDriveSessionUri, readDriveUpload, readDriveUploadDetails,
-  sendDriveRelayChunk, uploadMarker,
+  sendDriveRelayChunk, uploadMarker, uploadMetadataOptions,
 } from './browser-google.service.js'
 import { DRIVE_SESSION_MS, folderChanged, relayRange, UploadError } from './browser-upload.protocol.js'
 import {
@@ -76,20 +76,36 @@ function allowedUploadOrigin(origin?: string) {
 }
 
 function driveRoot(session: BrowserSession, context: GoogleContext) {
-  return googleUploadRequest(() => ensureGoogleAppFolder(connectedAccount(session), context.drive))
+  return googleUploadRequest(() => ensureGoogleAppFolder(connectedAccount(session), context.drive, uploadMetadataOptions.timeout))
 }
 
-async function prepareGoogleUpload(session: BrowserSession, context: GoogleContext) {
+async function googleParent(session: BrowserSession, context: GoogleContext, folderId?: string | null) {
+  if (!folderId) return driveRoot(session, context)
+  const parent = await googleUploadRequest(() => context.drive.files.get({
+    fileId: folderId, fields: 'id,mimeType,trashed',
+  }, uploadMetadataOptions), 'folder')
+  if (parent?.data.mimeType !== 'application/vnd.google-apps.folder' || parent.data.trashed) throw folderChanged()
+  return folderId
+}
+
+// Only share in-flight checks. A later upload must observe a moved or deleted folder.
+const pendingParents = new Map<string, Promise<string | null>>()
+
+function resolveGoogleParent(session: BrowserSession, context: GoogleContext, folderId?: string | null) {
+  const key = JSON.stringify([connectedAccount(session).id, folderId ?? null])
+  const pending = pendingParents.get(key)
+  if (pending) return pending
+  const lookup = googleParent(session, context, folderId).finally(() => pendingParents.delete(key))
+  pendingParents.set(key, lookup)
+  return lookup
+}
+
+async function prepareGoogleUpload(session: BrowserSession, context: GoogleContext, folderId?: string | null) {
   if (session.expectedProviderFileId) return session
-  const folder = await destinationFolder(prisma, session, connectedAccount(session).id)
-  if (folder?.providerFolderId) {
-    const parent = await googleUploadRequest(() => context.drive.files.get({
-      fileId: folder.providerFolderId!, fields: 'id,mimeType,trashed',
-    }, googleRequestOptions), 'folder')
-    if (parent?.data.mimeType !== 'application/vnd.google-apps.folder' || parent.data.trashed) throw folderChanged()
-  }
-  const parentId = folder?.providerFolderId ?? await driveRoot(session, context)
-  const generated = await googleUploadRequest(() => context.drive.files.generateIds({ count: 1, space: 'drive', type: 'files' }, googleRequestOptions))
+  const [parentId, generated] = await Promise.all([
+    resolveGoogleParent(session, context, folderId),
+    googleUploadRequest(() => context.drive.files.generateIds({ count: 1, space: 'drive', type: 'files' }, uploadMetadataOptions)),
+  ])
   const fileId = generated?.data.ids?.[0]
   if (!fileId || !parentId) throw providerPending()
   // Store the ID before creating any object, so every later attempt uses the same ID.
@@ -130,7 +146,7 @@ async function resumeGoogleUpload(session: BrowserSession, writerId: string, ori
   session = await ensureUploadReservation(session)
   const folder = await destinationFolder(prisma, session, connectedAccount(session).id)
   if (session.providerParentId && folder?.providerFolderId && folder.providerFolderId !== session.providerParentId) throw folderChanged()
-  session = await prepareGoogleUpload(session, context)
+  session = await prepareGoogleUpload(session, context, folder?.providerFolderId)
 
   if (session.sizeBytes === 0n) {
     await googleUploadRequest(() => context.drive.files.create({ requestBody: driveUploadMetadata(session), fields: 'id' }, googleRequestOptions), 'conflict')
@@ -216,7 +232,7 @@ export async function resumeBrowserUpload(key: UploadKey, writerId: string, opti
   })
 }
 
-export async function reconcileBrowserUpload(key: UploadKey, fromDriveListing = false) {
+export async function reconcileBrowserUpload(key: UploadKey, expectComplete = false) {
   return withUploadOperation(key, async (session) => {
     if (session.status === 'canceled') return cleanupCanceledUpload(session)
     if (session.status === 'completed' || !session.expectedProviderFileId) return uploadView(session)
@@ -226,9 +242,12 @@ export async function reconcileBrowserUpload(key: UploadKey, fromDriveListing = 
     }
 
     const context = await browserGoogleClient(account)
-    if (fromDriveListing || !session.googleSessionUriEncrypted) {
+    // A successful browser PUT or a Drive listing is only a hint. Verify the
+    // pinned object ourselves, and only probe for an offset if it's missing.
+    if (expectComplete || !session.googleSessionUriEncrypted) {
       const file = await driveObject(session, context)
-      return file ? finishGoogleUpload(session, file) : uploadView(session)
+      if (file) return finishGoogleUpload(session, file)
+      if (!session.googleSessionUriEncrypted) return uploadView(session)
     }
     const result = await probeDriveSession(session, await googleToken(context))
     if (result.state === 'ready') return uploadView(session, 'ready', result.offset)
