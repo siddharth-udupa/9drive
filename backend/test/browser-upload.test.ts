@@ -82,3 +82,49 @@ test('opens an upload for a pinned Google object and distinguishes a finished pr
     assert.deepEqual(await readDriveUploadDetails(drive, file.id), { file, etag: '"version"' })
   }
 })
+
+test('automatic folder uploads use free space even when the folder was created on the fuller Drive', async (t) => {
+  process.env.DATABASE_URL = 'unused'
+  process.env.FRONTEND_URL = 'https://dashboard.example'
+  process.env.JWT_ACCESS_SECRET = 'unused-browser-upload-test-jwt-key'
+  process.env.TOKEN_ENCRYPTION_KEY = 'unused-browser-upload-encryption-key'
+  const { prisma } = await import('../src/config/prisma.js')
+  const { startBrowserUpload, destinationFolder } = await import('../src/modules/uploads/browser-upload.store.js')
+  const accounts = [39n, 92n].map((used, index) => ({
+    id: String(index + 1), provider: 'google_drive', storageAccount: { availableBytes: 100n - used, lastSyncedAt: new Date() },
+  }))
+  const folder = { id: 'folder', connectedAccountId: '2', providerFolderId: 'drive-2-parent' }
+  let reserved = 0n
+  const db = {
+    $queryRaw: async () => [],
+    connectedAccount: {
+      findMany: async ({ where }: { where: { id?: string } }) => accounts.filter(account => !where.id || account.id === where.id),
+      findFirst: async () => accounts[1],
+    },
+    folder: { findFirst: async () => folder },
+    uploadSession: {
+      findUnique: async () => null,
+      groupBy: async () => [{ targetConnectedAccountId: '1', _sum: { sizeBytes: reserved } }],
+      create: async ({ data }: { data: UploadSession }) => data,
+    },
+    uploadRoutingPolicy: { upsert: async () => ({ mode: 'most_available', priorityAccountIds: ['2', '1'] }) },
+  }
+  const original = { $transaction: prisma.$transaction, uploadSession: prisma.uploadSession, connectedAccount: prisma.connectedAccount }
+  t.after(() => { Object.assign(prisma, original) })
+  Object.assign(prisma, {
+    $transaction: async (run: (tx: typeof db) => unknown) => run(db),
+    uploadSession: db.uploadSession,
+    connectedAccount: db.connectedAccount,
+  })
+  const request = { requestId: 'auto', fileName: 'test', mimeType: 'text/plain', sizeBytes: 1n, folderId: folder.id, targetAccountId: null }
+  const automatic = await startBrowserUpload('user', request)
+  assert.equal(automatic.targetConnectedAccountId, '1')
+  assert.equal(automatic.folderId, folder.id)
+  const tx = db as unknown as Parameters<typeof destinationFolder>[0]
+  assert.equal((await destinationFolder(tx, automatic, '1'))?.providerFolderId, null)
+  const manual = await startBrowserUpload('user', { ...request, requestId: 'manual', targetAccountId: '2' })
+  assert.equal(manual.targetConnectedAccountId, '2')
+  assert.equal((await destinationFolder(tx, manual, '2'))?.providerFolderId, folder.providerFolderId)
+  reserved = 60n
+  assert.equal((await startBrowserUpload('user', { ...request, requestId: 'reserved' })).targetConnectedAccountId, '2')
+})

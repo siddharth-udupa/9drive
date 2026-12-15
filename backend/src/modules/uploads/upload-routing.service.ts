@@ -3,6 +3,11 @@ import { prisma } from '../../config/prisma.js'
 import { syncGoogleQuota } from '../google/google.service.js'
 import { syncS3Quota } from '../s3/s3.service.js'
 
+// Virtual folders can span accounts. A Drive parent ID is only valid on its own account.
+export function providerFolderForAccount(folder: { connectedAccountId: string | null; providerFolderId: string | null } | null, accountId: string) {
+  return folder?.connectedAccountId === accountId ? folder.providerFolderId : null
+}
+
 export async function lockUploadRouting(db: Prisma.TransactionClient, userId: string) {
   await db.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR NO KEY UPDATE`
 }

@@ -4,7 +4,7 @@ import { env } from '../../config/env.js'
 import { prisma } from '../../config/prisma.js'
 import { hashToken } from '../../utils/crypto.js'
 import { DRIVE_SESSION_MS, folderChanged, uploadBusy, UploadError } from './browser-upload.protocol.js'
-import { lockUploadRouting, refreshStaleUploadQuotas, selectUploadAccount } from './upload-routing.service.js'
+import { lockUploadRouting, providerFolderForAccount, refreshStaleUploadQuotas, selectUploadAccount } from './upload-routing.service.js'
 
 export type Transport = 'direct' | 'relay'
 export type BrowserSession = Prisma.UploadSessionGetPayload<{ include: { targetConnectedAccount: true } }>
@@ -39,16 +39,6 @@ export function connectedAccount(session: BrowserSession) {
   return account
 }
 
-async function uploadTarget(db: Prisma.TransactionClient, userId: string, request: StartUpload) {
-  if (!request.folderId) return request.targetAccountId
-  const folder = await db.folder.findFirst({ where: { id: request.folderId, userId, deletedAt: null } })
-  if (!folder) throw new UploadError(404, 'UPLOAD_FOLDER_NOT_FOUND', 'The destination folder no longer exists.')
-  if (folder.connectedAccountId && request.targetAccountId && folder.connectedAccountId !== request.targetAccountId) {
-    throw new UploadError(409, 'UPLOAD_ACCOUNT_FOLDER_MISMATCH', 'This folder belongs to a different storage account. Choose its account or a different folder.')
-  }
-  return folder.connectedAccountId ?? request.targetAccountId
-}
-
 export async function startBrowserUpload(userId: string, request: StartUpload) {
   const fingerprint = hashToken(JSON.stringify([request.fileName, request.mimeType, request.sizeBytes.toString(), request.folderId, request.targetAccountId]))
   const where = { userId_clientRequestId: { userId, clientRequestId: request.requestId } }
@@ -66,14 +56,16 @@ export async function startBrowserUpload(userId: string, request: StartUpload) {
     throw new UploadError(413, 'UPLOAD_TOO_LARGE', 'The file exceeds the configured upload limit.')
   }
 
-  const target = await uploadTarget(prisma, userId, request)
-  await refreshStaleUploadQuotas(userId, target)
+  const { targetAccountId, folderId } = request
+  await refreshStaleUploadQuotas(userId, targetAccountId)
 
   return prisma.$transaction(async (db) => {
     await lockUploadRouting(db, userId)
     const started = await findExisting(db)
     if (started) return started
-    const targetAccountId = await uploadTarget(db, userId, request)
+    if (folderId && !await db.folder.findFirst({ where: { id: folderId, userId, deletedAt: null }, select: { id: true } })) {
+      throw new UploadError(404, 'UPLOAD_FOLDER_NOT_FOUND', 'The destination folder no longer exists.')
+    }
     if (targetAccountId && !await db.connectedAccount.findFirst({ where: { id: targetAccountId, userId, status: 'connected' }, select: { id: true } })) {
       throw new UploadError(409, 'UPLOAD_RECONNECT_ACCOUNT', 'The selected storage account is unavailable. Check the connection in Settings.')
     }
@@ -177,8 +169,8 @@ export async function extendRelayOperation(session: BrowserSession) {
 export async function destinationFolder(db: Prisma.TransactionClient, session: UploadSession, accountId: string) {
   if (!session.folderId) return null
   const folder = await db.folder.findFirst({ where: { id: session.folderId, userId: session.userId, deletedAt: null } })
-  if (!folder || (folder.connectedAccountId && folder.connectedAccountId !== accountId)) throw folderChanged()
-  return folder
+  if (!folder || (session.transport === 'webdav' && folder.connectedAccountId !== accountId)) throw folderChanged()
+  return { ...folder, providerFolderId: providerFolderForAccount(folder, accountId) }
 }
 
 type VerifiedFile = { name: string; mimeType: string; checksum: string | null }

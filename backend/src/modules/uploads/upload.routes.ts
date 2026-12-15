@@ -10,7 +10,7 @@ import { requireAuth, type AuthRequest } from '../../middleware/auth.middleware.
 import { ensureGoogleAppFolder, getAuthedGoogleClient, syncGoogleQuota } from '../google/google.service.js'
 import { buildS3ObjectKey, getS3ConfigForAccount, syncS3Quota, uploadS3Object } from '../s3/s3.service.js'
 import { createAuditLog } from '../../utils/audit.js'
-import { lockUploadRouting, selectAccount } from './upload-routing.service.js'
+import { lockUploadRouting, providerFolderForAccount, selectAccount } from './upload-routing.service.js'
 import { browserUploadRouter } from './browser-upload.routes.js'
 import { googleUploadUri, UploadError } from './browser-upload.protocol.js'
 
@@ -132,7 +132,7 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
         const mimeType = parsedType.success ? parsedType.data : 'application/octet-stream'
         const folderId = meta?.folderId || null
         const folder = folderId ? await prisma.folder.findFirstOrThrow({ where: { id: folderId, userId, deletedAt: null } }) : null
-        const account = await selectAccount(userId, sizeBytes, reservedBytesByAccount, folder?.connectedAccountId)
+        const account = await selectAccount(userId, sizeBytes, reservedBytesByAccount)
         if (!account) throw new UploadError(400, 'NO_ACCOUNT_WITH_ENOUGH_SPACE', 'No connected storage account has enough space for this upload.')
 
         const session = await prisma.uploadSession.create({ data: { userId, targetConnectedAccountId: account.id, folderId, fileName, mimeType, sizeBytes, status: 'uploading' } })
@@ -147,7 +147,7 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
           providerFileId = buildS3ObjectKey(config, userId, session.id, fileName)
           await uploadS3Object(config, providerFileId, body, mimeType, { contentLength: Number(sizeBytes), abortController: controller })
         } else {
-          const parent = folder?.providerFolderId ?? await ensureGoogleAppFolder(account)
+          const parent = providerFolderForAccount(folder, account.id) ?? await ensureGoogleAppFolder(account)
           const { token, url } = await openGoogleUpload(account, fileName, mimeType, sizeBytes, parent, controller.signal)
           const request: RequestInit & { duplex: 'half' } = {
             method: 'PUT', duplex: 'half', redirect: 'error', body: body as unknown as BodyInit, signal: controller.signal,
@@ -255,15 +255,8 @@ uploadRouter.post('/resumable/init', requireAuth, async (req: AuthRequest, res, 
     if (sizeBytes > BigInt(env.MAX_UPLOAD_BYTES)) return res.status(400).json({ code: 'UPLOAD_TOO_LARGE', message: 'File exceeds max upload size.' })
 
     const folderId = body.folderId || null
-    let targetAccountId = body.targetAccountId
-    if (folderId) {
-      const folderRecord = await prisma.folder.findFirstOrThrow({ where: { id: folderId, userId: req.user!.id, deletedAt: null } })
-      if (folderRecord.connectedAccountId) {
-        targetAccountId = folderRecord.connectedAccountId
-      }
-    }
-
-    const account = await selectAccount(req.user!.id, sizeBytes, undefined, targetAccountId)
+    const folder = folderId ? await prisma.folder.findFirstOrThrow({ where: { id: folderId, userId: req.user!.id, deletedAt: null } }) : null
+    const account = await selectAccount(req.user!.id, sizeBytes, undefined, body.targetAccountId)
     if (!account) return res.status(400).json({ code: 'NO_ACCOUNT_WITH_ENOUGH_SPACE', message: 'No connected storage account has enough space.' })
 
     if (account.provider !== 'google_drive') {
@@ -281,8 +274,7 @@ uploadRouter.post('/resumable/init', requireAuth, async (req: AuthRequest, res, 
       return res.status(201).json({ sessionId: session.id, provider: account.provider, offset: 0 })
     }
 
-    const folder = folderId ? await prisma.folder.findFirst({ where: { id: folderId, userId: req.user!.id, deletedAt: null } }) : null
-    const targetParentId = folder?.providerFolderId ?? await ensureGoogleAppFolder(account)
+    const targetParentId = providerFolderForAccount(folder, account.id) ?? await ensureGoogleAppFolder(account)
     const { url: sessionUri } = await openGoogleUpload(account, body.fileName, body.mimeType, sizeBytes, targetParentId)
 
     const session = await prisma.uploadSession.create({

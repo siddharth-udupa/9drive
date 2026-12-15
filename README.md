@@ -561,3 +561,7 @@ Build checks: `cd backend && npm run build` and `cd frontend && npm run build`.
 Copyright 2026 Zenhosta
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for details.
+
+## Acknowledgements
+
+This project was originally based on [9Drive](https://github.com/zenhosta/9drive) and has since evolved independently with significant architectural changes, new features, and improvements.
