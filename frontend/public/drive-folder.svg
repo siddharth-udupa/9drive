@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 490" fill="none">
+ <defs>
+  <linearGradient id="back" x2=".8" y2="1"><stop stop-color="#96eaff"/><stop offset=".55" stop-color="#347dee"/><stop offset="1" stop-color="#142891"/></linearGradient>
+  <linearGradient id="front" x2=".35" y2="1"><stop stop-color="#abedff"/><stop offset=".1" stop-color="#79caff"/><stop offset="1" stop-color="#4182ff"/></linearGradient>
+  <linearGradient id="paper" x2=".25" y2="1"><stop stop-color="white"/><stop offset="1" stop-color="#bed6ff"/></linearGradient>
+  <filter id="shadow" x="-50%" y="-50%" width="200%" height="210%"><feDropShadow dx="0" dy="18" stdDeviation="16" flood-color="#06186b" flood-opacity=".45"/></filter>
+  <path id="star" d="M0-15Q1-1 12 0Q1 1 0 15Q-1 1-12 0Q-1-1 0-15" fill="white"/>
+ </defs>
+ <g stroke="#d0e9ff" opacity=".45" transform="rotate(-18 340 244)">
+  <ellipse cx="340" cy="244" rx="311" ry="127" stroke-dasharray="6 8"/>
+  <ellipse cx="340" cy="244" rx="271" ry="198" opacity=".38"/>
+  <circle cx="65" cy="185" r="5" fill="white"/><circle cx="591" cy="294" r="6" fill="#9af9ff"/>
+ </g>
+ <use href="#star" x="144" y="132"/><use href="#star" x="546" y="305"/><use href="#star" x="424" y="58"/>
+ <g transform="rotate(-7 340 260)" filter="url(#shadow)">
+  <path d="M177 361V173Q177 151 199 151H273L310 186H470Q492 186 492 209V361Q492 388 465 388H204Q177 388 177 361" fill="url(#back)" stroke="#9adfff" stroke-width="3"/>
+  <g transform="rotate(-12 306 200)">
+   <rect x="238" y="85" width="163" height="215" rx="14" fill="url(#paper)"/>
+   <path d="M265 119H313" stroke="#496bef" stroke-width="13" stroke-linecap="round"/>
+   <path d="M265 149H373M265 170H371M265 191H325" stroke="#9aafe3" stroke-width="7" stroke-linecap="round"/>
+  </g>
+  <g transform="rotate(19 430 190)">
+   <rect x="335" y="120" width="176" height="154" rx="12" fill="white"/>
+   <rect x="346" y="131" width="154" height="115" rx="6" fill="#a4daff"/>
+   <circle cx="460" cy="161" r="17" fill="#ffcd62"/>
+   <path d="M346 220L402 162L480 246H346" fill="#6579eb"/><path d="M378 246L461 183L500 219V246" fill="#334bbf"/>
+  </g>
+  <path d="M178 363L199 240Q202 221 222 221H315L348 199H508Q529 199 525 222L499 363Q495 388 471 388H202Q174 388 178 363" fill="url(#front)" stroke="#c7f4ff" stroke-width="3"/>
+  <path d="M318 322C288 322 291 283 316 281C331 240 387 255 386 288C410 292 402 322 382 322Z" fill="white" opacity=".9"/>
+ </g>
+</svg>
