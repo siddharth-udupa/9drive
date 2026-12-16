@@ -11,7 +11,7 @@ const buttonVariants = cva(
         outline: 'border border-slate-200 bg-white text-slate-950 shadow-sm hover:bg-slate-50',
         ghost: 'text-slate-700 hover:bg-slate-100',
         soft: 'bg-slate-100 text-slate-950 shadow-sm hover:bg-slate-200',
-        danger: 'text-orange-600 hover:bg-orange-50',
+        danger: 'text-orange-600 hover:bg-orange-50 dark:hover:bg-orange-950/40',
       },
       size: {
         default: 'h-11 px-4 py-2',

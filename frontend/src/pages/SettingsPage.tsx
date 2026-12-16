@@ -347,7 +347,7 @@ export function SettingsPage() {
 
                 {showGoogleHelp && (
                   <div className="mb-4 rounded-xl bg-slate-50 dark:bg-slate-900/60 p-3.5 text-[13px] leading-relaxed text-slate-600 border border-slate-100 dark:border-slate-800">
-                    <p className="font-bold text-slate-800 dark:text-slate-200 mb-1.5">How to setup Google credentials:</p>
+                    <p className="font-bold text-slate-800 mb-1.5">How to setup Google credentials:</p>
                     <ol className="list-decimal pl-4 space-y-1.5">
                       <li>Go to <a href="https://console.cloud.google.com" target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">Google Cloud Console</a>.</li>
                       <li>Enable the <strong>Google Drive API</strong> in your project.</li>

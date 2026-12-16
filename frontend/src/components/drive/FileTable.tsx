@@ -109,8 +109,8 @@ export function FileTable({ files, mode = 'default', selectedFileIds = new Set<s
                         }}
                         className={
                           copiedFileId === file.id
-                            ? "inline-flex h-7 px-2 items-center justify-center rounded-lg text-[11px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 transition-all scale-95"
-                            : "inline-flex h-7 px-2 items-center justify-center rounded-lg text-[11px] font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 transition-colors"
+                            ? "inline-flex h-7 px-2 items-center justify-center rounded-lg text-[11px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 dark:hover:bg-emerald-950/40 transition-all scale-95"
+                            : "inline-flex h-7 px-2 items-center justify-center rounded-lg text-[11px] font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 dark:hover:bg-blue-950/40 transition-colors"
                         }
                       >
                         {copiedFileId === file.id ? 'Copied!' : 'Copy Link'}

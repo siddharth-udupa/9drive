@@ -55,15 +55,18 @@ body {
 }
 
 .dark :is(.bg-white, .bg-white\/95, .bg-white\/80) { background-color: var(--surface); }
-.dark :is(.text-slate-800, .text-slate-900, .text-slate-950, .text-black) { color: var(--ink); }
-.dark :is(.text-blue-600, .text-blue-700, .text-indigo-600) { color: var(--accent); }
+.dark :is(.text-slate-800, .text-slate-900, .text-slate-950, .text-black, .text-blue-950) { color: var(--ink); }
+.dark :is(.text-slate-100, .text-slate-200) { color: #dce6f7; }
+.dark .text-slate-300 { color: #8396b5; }
+.dark :is(.text-blue-500, .text-blue-600, .text-blue-700, .text-indigo-600) { color: var(--accent); }
 .dark :is(.bg-blue-50, .bg-indigo-50) { background-color: #233964; }
 .dark :is(.bg-red-50, .bg-orange-50) { background-color: #422736; }
-.dark :is(.text-red-600, .text-red-700, .text-orange-600) { color: #ffaca2; }
-.dark .bg-emerald-50 { background-color: #143d39; }
+.dark :is(.text-red-600, .text-red-700, .text-orange-600, .text-orange-700) { color: #ffaca2; }
+.dark .text-rose-600 { color: #ffb3c1; }
+.dark :is(.bg-emerald-50, .bg-emerald-100) { background-color: #143d39; }
 .dark :is(.text-emerald-600, .text-emerald-700) { color: #79e5c3; }
 .dark .bg-amber-50 { background-color: #40351f; }
-.dark :is(.text-amber-600, .text-amber-700) { color: #ffda87; }
+.dark :is(.text-amber-600, .text-amber-700, .text-yellow-600) { color: #ffda87; }
 .dark :is(input, select, textarea) { color: var(--ink); }
 .dark :is(input, select, textarea):focus { border-color: var(--accent); }
 
