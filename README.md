@@ -12,7 +12,6 @@
   <img alt="Node.js 20+" src="https://img.shields.io/badge/node-20%2B-339933?logo=node.js&logoColor=white" />
   <img alt="PostgreSQL 14+" src="https://img.shields.io/badge/postgresql-14%2B-4169E1?logo=postgresql&logoColor=white" />
   <img alt="Docker ready" src="https://img.shields.io/badge/docker-ready-2496ED?logo=docker&logoColor=white" />
-  <a href="https://9drive.zenhosta.com"><img alt="Live preview" src="https://img.shields.io/badge/live-preview-6366f1" /></a>
 </p>
 
 <p align="center">
@@ -37,8 +36,6 @@ Every Google account comes with 15 GB of free storage. If you have a few account
 - 🔗 **Sharing that works.** Public links with a built-in viewer, embeds, and invites for files and folders.
 - 🔌 **An upload API.** Send files from scripts or CI with an API key.
 - 🏠 **Your own server.** Files stream straight through your backend to your storage. Nothing is written to the server's disk.
-
-Try the live preview at **[9drive.zenhosta.com](https://9drive.zenhosta.com)**.
 
 ## Screenshots
 
@@ -105,7 +102,7 @@ Pick the option that suits you. Docker is the easiest.
 You only need Docker. PostgreSQL is included.
 
 ```bash
-git clone https://github.com/zenhosta/9drive.git
+git clone https://github.com/siddharth-udupa/9drive.git
 cd 9drive
 cp .env.docker.example .env      # Windows PowerShell: Copy-Item .env.docker.example .env
 # open .env and set POSTGRES_PASSWORD, JWT_ACCESS_SECRET, and TOKEN_ENCRYPTION_KEY to long random strings
@@ -259,6 +256,79 @@ Keep the MySQL dump and database until you have verified the PostgreSQL install.
 4. Go to **All Files**, create a folder, and upload something. Watch the progress panel in the corner.
 5. Right-click the file and choose **Share Link**, then open the link in a private window.
 
+## Agent setup procedure
+
+Use this procedure when an AI agent or automation script needs to set up the project non-interactively from a clean checkout. Run the commands from the repository root instead of running the interactive `setup.sh` / `setup.ps1` scripts. A local PostgreSQL 14+ server is assumed; if you prefer Docker, use [Option A](#option-a-docker-recommended) instead.
+
+### Manual setup code (Linux/macOS)
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/siddharth-udupa/9drive.git
+cd 9drive
+
+# 2. Verify prerequisites (Node.js 20+, npm, PostgreSQL client tools)
+node --version
+npm --version
+psql --version
+
+# 3. Create backend/.env with fresh random secrets if it does not exist
+if [ ! -f backend/.env ]; then
+  cat > backend/.env <<EOF
+DATABASE_URL="postgresql://postgres@localhost:5432/9drive?schema=public"
+APP_PORT=4000
+FRONTEND_URL="http://localhost:5173"
+JWT_ACCESS_SECRET="$(node -e "process.stdout.write(require('crypto').randomBytes(32).toString('hex'))")"
+TOKEN_ENCRYPTION_KEY="$(node -e "process.stdout.write(require('crypto').randomBytes(32).toString('hex'))")"
+ACCESS_TOKEN_TTL_SECONDS=900
+REFRESH_TOKEN_TTL_DAYS=30
+MAX_UPLOAD_BYTES=5368709120
+GOOGLE_DIRECT_UPLOADS=false
+RECAPTCHA_SECRET_KEY=""
+GOOGLE_CLIENT_ID=""
+GOOGLE_CLIENT_SECRET=""
+GOOGLE_REDIRECT_URI="http://localhost:4000/connected-accounts/google/callback"
+EOF
+fi
+
+# 4. Create frontend/.env if it does not exist
+if [ ! -f frontend/.env ]; then
+  cat > frontend/.env <<EOF
+VITE_API_URL=http://localhost:4000
+VITE_RECAPTCHA_SITE_KEY=
+EOF
+fi
+
+# 5. Create the PostgreSQL database (skip if it already exists)
+createdb 9drive
+
+# 6. Install dependencies and generate the Prisma client
+(cd backend && npm install && npm run prisma:generate)
+(cd frontend && npm install)
+
+# 7. Apply the committed database migrations
+(cd backend && npm run db:migrate:deploy)
+```
+
+Start the backend and frontend in separate terminals (or background processes):
+
+```bash
+cd backend && npm run dev      # http://localhost:4000
+```
+
+```bash
+cd frontend && npm run dev     # http://localhost:5173
+```
+
+### Agent checklist
+
+1. Use `https://github.com/siddharth-udupa/9drive.git` as the repository URL. Never commit `backend/.env` or `frontend/.env`.
+2. Keep generated secrets in the `.env` files only; do not print them in logs or commit them.
+3. Wait for the backend to respond at `http://localhost:4000/health` and the frontend at `http://localhost:5173` before continuing.
+4. Google sign-in is optional for local setup. To enable it later, fill `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` in `backend/.env`, then run `cd backend && npm run seed:google-config` (or configure them in **Settings → Google Credentials** as an administrator).
+5. After changing code, verify with `cd backend && npm run build` and `cd frontend && npm run build`.
+6. On Windows, create the same `.env` files with PowerShell or run `powershell -ExecutionPolicy Bypass -File .\setup.ps1`, then run the equivalent commands above.
+
 ## Connecting Google Drive
 
 Google sign-in and Drive access need a free OAuth client from **Google Cloud Console** (not Google Search Console). It takes about 10 minutes, once.
@@ -374,7 +444,7 @@ Rotate the password hash and restart the listener to revoke access. On Vercel th
    ```
 2. **Clone and configure:**
    ```bash
-   git clone https://github.com/zenhosta/9drive.git
+   git clone https://github.com/siddharth-udupa/9drive.git
    cd 9drive
    cp .env.docker.example .env
    nano .env
@@ -554,7 +624,7 @@ Build checks: `cd backend && npm run build` and `cd frontend && npm run build`.
 
 ## Star history
 
-[![Star History Chart](https://star-history.dera.page/svg?repos=zenhosta/9drive&type=Date)](https://star-history.dera.page/#zenhosta/9drive&type=Date)
+[![Star History Chart](https://star-history.dera.page/svg?repos=siddharth-udupa/9drive&type=Date)](https://star-history.dera.page/#siddharth-udupa/9drive&type=Date)
 
 ## License
 
@@ -564,4 +634,4 @@ Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for detai
 
 ## Acknowledgements
 
-This project was originally based on [9Drive](https://github.com/zenhosta/9drive) and has since evolved independently with significant architectural changes, new features, and improvements.
+This project was originally based on 9Drive and has since evolved independently with significant architectural changes, new features, and improvements.
