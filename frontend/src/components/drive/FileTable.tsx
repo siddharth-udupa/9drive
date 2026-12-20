@@ -1,4 +1,4 @@
-import { FolderOpen, MoreVertical, Star } from 'lucide-react'
+import { Loader2, FolderOpen, MoreVertical, Star } from 'lucide-react'
 import { type MouseEvent, useState } from 'react'
 import { AvatarStack } from '@/components/drive/AvatarStack'
 import { FileIcon } from '@/components/drive/FileIcon'
@@ -7,6 +7,8 @@ import { apiFetch } from '@/lib/api'
 import { useMediaQuery } from '@/lib/use-media-query'
 
 export function FileTable({ files, mode = 'default', selectedFileIds = new Set<string>(), allSelected = false, onFileContextMenu, onToggleFile, onToggleAll }: { files: FileItem[]; mode?: 'default' | 'shared' | 'recent' | 'starred' | 'archived'; selectedFileIds?: Set<string>; allSelected?: boolean; onFileContextMenu?: (event: MouseEvent<HTMLElement>, file: FileItem) => void; onToggleFile?: (file: FileItem) => void; onToggleAll?: () => void }) {
+  const [copyFailedId, setCopyFailedId] = useState<string | null>(null)
+  const [copyingId, setCopyingId] = useState<string | null>(null)
   const [copiedFileId, setCopiedFileId] = useState<string | null>(null)
   const isDesktop = useMediaQuery('(min-width: 640px)')
 
@@ -98,14 +100,24 @@ export function FileTable({ files, mode = 'default', selectedFileIds = new Set<s
                     <div className="opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex gap-1.5">
                       <button
                         title="Copy Link"
+                        disabled={Boolean(copyingId)}
+                        aria-busy={copyingId === file.id}
                         onClick={async (event) => {
                           event.stopPropagation()
+                          if (!file.id || copyingId) return
+                          setCopyFailedId(null)
+                          setCopiedFileId(null)
+                          setCopyingId(file.id)
                           try {
                             const data = await apiFetch<{ url: string }>(`/files/${file.id}/share`, { method: 'POST' })
                             await navigator.clipboard.writeText(data.url)
                             setCopiedFileId(file.id ?? null)
                             setTimeout(() => setCopiedFileId(null), 2000)
-                          } catch { /* ignore */ }
+                          } catch {
+                            setCopyFailedId(file.id)
+                          } finally {
+                            setCopyingId(null)
+                          }
                         }}
                         className={
                           copiedFileId === file.id
@@ -113,7 +125,8 @@ export function FileTable({ files, mode = 'default', selectedFileIds = new Set<s
                             : "inline-flex h-7 px-2 items-center justify-center rounded-lg text-[11px] font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 dark:hover:bg-blue-950/40 transition-colors"
                         }
                       >
-                        {copiedFileId === file.id ? 'Copied!' : 'Copy Link'}
+                        {copyingId === file.id && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
+                        {copiedFileId === file.id ? 'Copied!' : copyFailedId === file.id ? 'Retry Copy' : 'Copy Link'}
                       </button>
                       <button
                         title="Move File"

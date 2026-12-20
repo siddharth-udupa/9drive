@@ -21,12 +21,13 @@ type TrashFile = {
 export function TrashPage() {
   const [files, setFiles] = useState<TrashFile[]>([])
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
-  const [loading, setLoading] = useState(false)
+  const [pending, setPending] = useState<string | null>(null)
+  const loading = Boolean(pending)
   const [message, setMessage] = useState('')
   const [messageType, setMessageType] = useState<'success' | 'error' | ''>('')
 
   async function loadTrash() {
-    setLoading(true)
+    setPending('list')
     try {
       const data = await apiFetch<{ files: TrashFile[] }>('/files/trash')
       setFiles(data.files)
@@ -34,7 +35,7 @@ export function TrashPage() {
       setMessage(error instanceof Error ? error.message : 'Failed to load trash')
       setMessageType('error')
     } finally {
-      setLoading(false)
+      setPending(null)
     }
   }
 
@@ -57,9 +58,9 @@ export function TrashPage() {
     }
   }
 
-  async function handleRestore(ids: string[]) {
+  async function handleRestore(ids: string[], rowId?: string) {
     if (ids.length === 0) return
-    setLoading(true)
+    setPending('restore:' + (rowId ?? 'selection'))
     setMessage('')
     try {
       await apiFetch('/files/batch/restore', {
@@ -79,14 +80,14 @@ export function TrashPage() {
       setMessage(error instanceof Error ? error.message : 'Failed to restore files')
       setMessageType('error')
     } finally {
-      setLoading(false)
+      setPending(null)
     }
   }
 
-  async function handlePermanentDelete(ids: string[]) {
+  async function handlePermanentDelete(ids: string[], rowId?: string) {
     if (ids.length === 0) return
     if (!confirm(`Are you sure you want to permanently delete ${ids.length} file(s)? This action cannot be undone.`)) return
-    setLoading(true)
+    setPending('delete:' + (rowId ?? 'selection'))
     setMessage('')
     try {
       await apiFetch('/files/batch/permanent', {
@@ -106,7 +107,7 @@ export function TrashPage() {
       setMessage(error instanceof Error ? error.message : 'Failed to permanently delete files')
       setMessageType('error')
     } finally {
-      setLoading(false)
+      setPending(null)
     }
   }
 
@@ -118,11 +119,11 @@ export function TrashPage() {
         actions={
           selectedIds.size > 0 ? (
             <>
-              <Button variant="outline" onClick={() => handleRestore(Array.from(selectedIds))} disabled={loading}>
-                <RotateCcw className="h-4 w-4" /> Restore Selected ({selectedIds.size})
+              <Button variant="outline" onClick={() => handleRestore(Array.from(selectedIds))} disabled={loading} loading={pending === 'restore:selection'}>
+                {pending !== 'restore:selection' && <RotateCcw className="h-4 w-4" />} Restore Selected ({selectedIds.size})
               </Button>
-              <Button variant="danger" onClick={() => handlePermanentDelete(Array.from(selectedIds))} disabled={loading}>
-                <Trash2 className="h-4 w-4" /> Delete Selected ({selectedIds.size})
+              <Button variant="danger" onClick={() => handlePermanentDelete(Array.from(selectedIds))} disabled={loading} loading={pending === 'delete:selection'}>
+                {pending !== 'delete:selection' && <Trash2 className="h-4 w-4" />} Delete Selected ({selectedIds.size})
               </Button>
             </>
           ) : null
@@ -198,20 +199,22 @@ export function TrashPage() {
                         <Button
                           variant="ghost"
                           size="sm"
-                          onClick={() => handleRestore([file.id])}
+                          onClick={() => handleRestore([file.id], file.id)}
+                          loading={pending === 'restore:' + file.id}
                           disabled={loading}
                           title="Restore"
                         >
-                          <RotateCcw className="h-4 w-4" />
+                          {pending !== 'restore:' + file.id && <RotateCcw className="h-4 w-4" />}
                         </Button>
                         <Button
                           variant="danger"
                           size="sm"
-                          onClick={() => handlePermanentDelete([file.id])}
+                          onClick={() => handlePermanentDelete([file.id], file.id)}
+                          loading={pending === 'delete:' + file.id}
                           disabled={loading}
                           title="Delete Permanently"
                         >
-                          <Trash2 className="h-4 w-4 text-red-500" />
+                          {pending !== 'delete:' + file.id && <Trash2 className="h-4 w-4 text-red-500" />}
                         </Button>
                       </div>
                     </td>

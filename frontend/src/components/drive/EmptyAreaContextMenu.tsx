@@ -1,6 +1,7 @@
-import { ClipboardPaste, FolderPlus, Upload } from 'lucide-react'
+import { Loader2, ClipboardPaste, FolderPlus, Upload } from 'lucide-react'
 
 type Props = {
+  pending?: string | null
   x: number
   y: number
   open: boolean
@@ -11,10 +12,11 @@ type Props = {
   onPasteFolder?: () => void
 }
 
-function MenuItem({ icon: Icon, label, onClick, accent = false }: { icon: React.ElementType; label: string; onClick: () => void; accent?: boolean }) {
+function MenuItem({ loading, icon: Icon, label, onClick, accent = false }: { loading?: boolean; icon: React.ElementType; label: string; onClick: () => void; accent?: boolean }) {
   return (
     <button
       type="button"
+      aria-busy={loading || undefined}
       onClick={onClick}
       className={[
         'group flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-semibold transition-all duration-150',
@@ -29,14 +31,14 @@ function MenuItem({ icon: Icon, label, onClick, accent = false }: { icon: React.
           ? 'bg-blue-50 text-blue-500 group-hover:bg-blue-100 dark:bg-blue-950/30'
           : 'bg-slate-100 text-slate-500 group-hover:bg-white group-hover:shadow-sm dark:bg-slate-800 dark:text-slate-400',
       ].join(' ')}>
-        <Icon className="h-3.5 w-3.5" />
+        {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Icon className="h-3.5 w-3.5" />}
       </span>
       <span className="flex-1 text-left">{label}</span>
     </button>
   )
 }
 
-export function EmptyAreaContextMenu({ x, y, open, canPasteFolder = false, onClose, onUpload, onCreateFolder, onPasteFolder }: Props) {
+export function EmptyAreaContextMenu({ pending, x, y, open, canPasteFolder = false, onClose, onUpload, onCreateFolder, onPasteFolder }: Props) {
   if (!open) return null
   const safeX = Math.max(12, Math.min(x, window.innerWidth - 228))
   const safeY = Math.max(12, Math.min(y, window.innerHeight - 160))
@@ -56,16 +58,16 @@ export function EmptyAreaContextMenu({ x, y, open, canPasteFolder = false, onClo
             : { insetInline: '0.75rem', bottom: '0.75rem', position: 'fixed' }
         }
       >
-        <div className="p-1.5">
+        <fieldset disabled={Boolean(pending)} className="min-w-0 p-1.5">
           <MenuItem icon={Upload} label="Upload File" onClick={onUpload} accent />
           <MenuItem icon={FolderPlus} label="New Folder" onClick={onCreateFolder} />
           {canPasteFolder && onPasteFolder ? (
             <>
               <div className="my-1 h-px bg-slate-100 dark:bg-slate-800" />
-              <MenuItem icon={ClipboardPaste} label="Paste Folder Here" onClick={onPasteFolder} />
+              <MenuItem loading={pending === 'paste'} icon={ClipboardPaste} label="Paste Folder Here" onClick={onPasteFolder} />
             </>
           ) : null}
-        </div>
+        </fieldset>
       </div>
     </>
   )

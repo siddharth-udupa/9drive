@@ -1,7 +1,8 @@
-import { Copy, Download, Edit3, Eye, FolderInput, Info, Link2, Trash2, UserPlus } from 'lucide-react'
+import { Loader2, Copy, Download, Edit3, Eye, FolderInput, Info, Link2, Trash2, UserPlus } from 'lucide-react'
 import type { FileItem } from '@/data/drive-data'
 
 type Props = {
+  pending?: string | null
   x: number
   y: number
   file: FileItem | null
@@ -31,10 +32,11 @@ const kindLabels: Record<string, string> = {
   doc: 'Document',
 }
 
-function MenuItem({ icon: Icon, label, onClick, danger = false, kbd }: { icon: React.ElementType; label: string; onClick: () => void; danger?: boolean; kbd?: string }) {
+function MenuItem({ loading, icon: Icon, label, onClick, danger = false, kbd }: { loading?: boolean; icon: React.ElementType; label: string; onClick: () => void; danger?: boolean; kbd?: string }) {
   return (
     <button
       type="button"
+      aria-busy={loading || undefined}
       onClick={onClick}
       className={[
         'group relative flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-semibold transition-all duration-150',
@@ -49,7 +51,7 @@ function MenuItem({ icon: Icon, label, onClick, danger = false, kbd }: { icon: R
           ? 'bg-red-50 text-red-500 group-hover:bg-red-100 dark:bg-red-950/30 dark:text-red-400'
           : 'bg-slate-100 text-slate-500 group-hover:bg-white group-hover:shadow-sm dark:bg-slate-800 dark:text-slate-400',
       ].join(' ')}>
-        <Icon className="h-3.5 w-3.5" />
+        {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Icon className="h-3.5 w-3.5" />}
       </span>
       <span className="flex-1 text-left">{label}</span>
       {kbd && (
@@ -61,7 +63,7 @@ function MenuItem({ icon: Icon, label, onClick, danger = false, kbd }: { icon: R
   )
 }
 
-export function FileContextMenu({ x, y, file, onClose, onView, onDownload, onRename, onMove, onDetails, onShare, onCopyLink, onInvite, onDelete }: Props) {
+export function FileContextMenu({ pending, x, y, file, onClose, onView, onDownload, onRename, onMove, onDetails, onShare, onCopyLink, onInvite, onDelete }: Props) {
   if (!file) return null
 
   const safeX = Math.max(12, Math.min(x, window.innerWidth - 228))
@@ -121,23 +123,23 @@ export function FileContextMenu({ x, y, file, onClose, onView, onDownload, onRen
         </div>
 
         {/* Actions */}
-        <div className="p-1.5">
+        <fieldset disabled={Boolean(pending)} className="min-w-0 p-1.5">
           <MenuItem icon={Eye} label="Preview" onClick={onView} kbd="↵" />
-          <MenuItem icon={Download} label="Download" onClick={onDownload} />
+          <MenuItem loading={pending === 'downloadFile'} icon={Download} label="Download" onClick={onDownload} />
           <MenuItem icon={Edit3} label="Rename" onClick={onRename} />
           <MenuItem icon={FolderInput} label="Move to Folder" onClick={onMove} />
           <MenuItem icon={Info} label="Details" onClick={onDetails} />
 
           <div className="my-1 h-px bg-slate-100 dark:bg-slate-800" />
 
-          <MenuItem icon={Link2} label="Share Link" onClick={handleShare} />
-          <MenuItem icon={Copy} label="Copy Link" onClick={handleCopyLink} kbd="Ctrl+L" />
+          <MenuItem loading={pending === 'shareFile'} icon={Link2} label="Share Link" onClick={handleShare} />
+          <MenuItem loading={pending === 'copyShareLinkDirect'} icon={Copy} label="Copy Link" onClick={handleCopyLink} kbd="Ctrl+L" />
           <MenuItem icon={UserPlus} label="Invite Member" onClick={onInvite} />
 
           <div className="my-1 h-px bg-slate-100 dark:bg-slate-800" />
 
           <MenuItem icon={Trash2} label="Delete" onClick={onDelete} danger />
-        </div>
+        </fieldset>
       </div>
     </>
   )

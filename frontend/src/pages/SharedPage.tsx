@@ -1,3 +1,4 @@
+import { usePendingAction } from '@/lib/use-pending-action'
 import { useEffect, useState } from 'react'
 import { Clock, FileArchive, Folder, Trash2, Users, UserCheck } from 'lucide-react'
 import { MetricCard } from '@/components/drive/MetricCard'
@@ -29,6 +30,7 @@ export function SharedPage() {
   const [sentInvites, setSentInvites] = useState<Invite[]>([])
   const [receivedInvites, setReceivedInvites] = useState<Invite[]>([])
   const [message, setMessage] = useState('')
+  const revoke = usePendingAction(setMessage)
   const pendingCount = sentInvites.filter((invite) => invite.status === 'pending').length
   const acceptedCount = sentInvites.filter((invite) => invite.status === 'accepted').length
 
@@ -90,7 +92,7 @@ export function SharedPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <span className="rounded-full bg-white px-3 py-1 text-xs font-bold capitalize text-slate-600">{invite.role}</span>
                 <span className={cn('rounded-full px-3 py-1 text-xs font-bold capitalize', invite.status === 'accepted' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700')}>{invite.status}</span>
-                <Button variant="danger" size="sm" onClick={() => revokeInvite(invite.id)}><Trash2 className="h-4 w-4" />Revoke</Button>
+                <Button variant="danger" size="sm" disabled={Boolean(revoke.pending)} loading={revoke.pending === invite.id} onClick={() => revoke.run(invite.id, () => revokeInvite(invite.id))}><Trash2 className="h-4 w-4" />Revoke</Button>
               </div>
             </div>
           ))}

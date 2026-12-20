@@ -1,3 +1,4 @@
+import { usePendingAction } from '@/lib/use-pending-action'
 import { useEffect, useState, type FormEvent } from 'react'
 import { CheckCircle, Clipboard, KeyRound, ShieldCheck, Trash2, UploadCloud } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -31,6 +32,7 @@ export function ApiManagementPage() {
   const [keyName, setKeyName] = useState('')
   const [secret, setSecret] = useState('')
   const [message, setMessage] = useState('')
+  const revoke = usePendingAction(setMessage)
   const [loading, setLoading] = useState(false)
 
   async function load() {
@@ -89,7 +91,7 @@ export function ApiManagementPage() {
           <div className="mt-4 grid gap-3">
             {apiKeys.length === 0 ? <div className="rounded-2xl border border-dashed border-slate-300 p-5 text-center sm:p-6"><KeyRound className="mx-auto h-8 w-8 text-blue-600" /><p className="mt-3 font-extrabold">No API keys yet</p><p className="mt-1 text-sm text-slate-500">Create one key, copy it once, then use the docs below.</p><Button className="mt-4 w-full sm:w-auto" onClick={() => setCreateOpen(true)}>Create API Key</Button></div> : apiKeys.map((apiKey) => <div key={apiKey.id} className="grid min-w-0 gap-4 rounded-2xl bg-slate-50 p-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
               <div className="min-w-0"><div className="flex min-w-0 flex-wrap items-center gap-2"><p className="min-w-0 break-words font-semibold text-slate-950">{apiKey.name}</p><span className={apiKey.status === 'active' ? 'rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-bold text-emerald-700' : 'rounded-full bg-slate-200 px-2 py-0.5 text-xs font-bold text-slate-600'}>{apiKey.status}</span></div><div className="mt-2 grid min-w-0 gap-1 text-sm text-slate-500 sm:grid-cols-2"><p className="min-w-0 truncate"><span className="font-semibold text-slate-700">Prefix:</span> {apiKey.keyPrefix}...</p><p className="min-w-0 break-words"><span className="font-semibold text-slate-700">Created:</span> {formatDate(apiKey.createdAt)}</p><p className="min-w-0 break-words"><span className="font-semibold text-slate-700">Last used:</span> {apiKey.lastUsedAt ? formatDate(apiKey.lastUsedAt) : 'Never'}</p><p className="min-w-0 break-words"><span className="font-semibold text-slate-700">Scope:</span> {apiKey.scopes.join(', ')}</p></div></div>
-              <Button className="w-full lg:w-auto" variant="danger" onClick={() => revokeKey(apiKey.id)} disabled={apiKey.status === 'revoked'}><Trash2 className="h-4 w-4" />Revoke</Button>
+              <Button className="w-full lg:w-auto" variant="danger" loading={revoke.pending === apiKey.id} onClick={() => revoke.run(apiKey.id, () => revokeKey(apiKey.id))} disabled={Boolean(revoke.pending) || apiKey.status === 'revoked'}><Trash2 className="h-4 w-4" />Revoke</Button>
             </div>)}
           </div>
         </Card>
@@ -105,10 +107,10 @@ export function ApiManagementPage() {
         </Card>
       </div>
 
-      <DummyModal open={createOpen} title="Create API Key" description="API keys can upload files using the public API." onClose={() => setCreateOpen(false)}>
+      <DummyModal busy={loading} open={createOpen} title="Create API Key" description="API keys can upload files using the public API." onClose={() => setCreateOpen(false)}>
         <form className="grid gap-4" onSubmit={createKey}>
           <input className="h-11 rounded-xl border border-slate-200 px-3 text-sm" placeholder="Key name" value={keyName} onChange={(event) => setKeyName(event.target.value)} required />
-          <div className="grid gap-3 sm:flex sm:justify-end"><Button variant="outline" type="button" onClick={() => setCreateOpen(false)} disabled={loading}>Cancel</Button><Button type="submit" disabled={loading}>{loading ? 'Creating...' : 'Create Key'}</Button></div>
+          <div className="grid gap-3 sm:flex sm:justify-end"><Button variant="outline" type="button" onClick={() => setCreateOpen(false)} disabled={loading}>Cancel</Button><Button type="submit" loading={loading}>{loading ? 'Creating...' : 'Create Key'}</Button></div>
         </form>
       </DummyModal>
     </>

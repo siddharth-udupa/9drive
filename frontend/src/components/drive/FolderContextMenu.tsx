@@ -1,7 +1,8 @@
-import { Copy, Edit3, FolderOpen, Scissors, Trash2, UserPlus } from 'lucide-react'
+import { Loader2, Copy, Edit3, FolderOpen, Scissors, Trash2, UserPlus } from 'lucide-react'
 import type { FolderItem } from '@/data/drive-data'
 
 type Props = {
+  pending?: string | null
   x: number
   y: number
   folder: FolderItem | null
@@ -13,10 +14,11 @@ type Props = {
   onDelete: () => void
 }
 
-function MenuItem({ icon: Icon, label, onClick, danger = false, kbd }: { icon: React.ElementType; label: string; onClick: () => void; danger?: boolean; kbd?: string }) {
+function MenuItem({ loading, icon: Icon, label, onClick, danger = false, kbd }: { loading?: boolean; icon: React.ElementType; label: string; onClick: () => void; danger?: boolean; kbd?: string }) {
   return (
     <button
       type="button"
+      aria-busy={loading || undefined}
       onClick={onClick}
       className={[
         'group relative flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-semibold transition-all duration-150',
@@ -31,7 +33,7 @@ function MenuItem({ icon: Icon, label, onClick, danger = false, kbd }: { icon: R
           ? 'bg-red-50 text-red-500 group-hover:bg-red-100 dark:bg-red-950/30 dark:text-red-400'
           : 'bg-slate-100 text-slate-500 group-hover:bg-white group-hover:shadow-sm dark:bg-slate-800 dark:text-slate-400',
       ].join(' ')}>
-        <Icon className="h-3.5 w-3.5" />
+        {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Icon className="h-3.5 w-3.5" />}
       </span>
       <span className="flex-1 text-left">{label}</span>
       {kbd && (
@@ -43,7 +45,7 @@ function MenuItem({ icon: Icon, label, onClick, danger = false, kbd }: { icon: R
   )
 }
 
-export function FolderContextMenu({ x, y, folder, onClose, onCut, onRename, onInvite, onCopyLink, onDelete }: Props) {
+export function FolderContextMenu({ pending, x, y, folder, onClose, onCut, onRename, onInvite, onCopyLink, onDelete }: Props) {
   if (!folder) return null
   const safeX = Math.max(12, Math.min(x, window.innerWidth - 228))
   const safeY = Math.max(12, Math.min(y, window.innerHeight - 280))
@@ -77,14 +79,14 @@ export function FolderContextMenu({ x, y, folder, onClose, onCut, onRename, onIn
         </div>
 
         {/* Actions */}
-        <div className="p-1.5">
-          <MenuItem icon={Copy} label="Copy Link" onClick={onCopyLink} />
+        <fieldset disabled={Boolean(pending)} className="min-w-0 p-1.5">
+          <MenuItem loading={pending === 'copyFolderLink'} icon={Copy} label="Copy Link" onClick={onCopyLink} />
           <MenuItem icon={Scissors} label="Cut" onClick={onCut} kbd="⌘X" />
           <MenuItem icon={Edit3} label="Rename" onClick={onRename} />
           <MenuItem icon={UserPlus} label="Invite Member" onClick={onInvite} />
           <div className="my-1 h-px bg-slate-100 dark:bg-slate-800" />
           <MenuItem icon={Trash2} label="Delete Folder" onClick={onDelete} danger />
-        </div>
+        </fieldset>
       </div>
     </>
   )
