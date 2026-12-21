@@ -15,8 +15,7 @@ import { FolderGrid, type FolderSizeScale } from '@/components/drive/FolderGrid'
 import { defaultFolderColor, defaultFolderIconUrl, folderColorOptions, folderIconOptions, normalizeFolderColor, normalizeIconUrl } from '@/components/drive/FolderVisual'
 import { PageHeader } from '@/components/drive/PageHeader'
 import { Input } from '@/components/ui/input'
-import { API_URL, apiFetch, formatBytes, formatDate } from '@/lib/api'
-import { getAccessToken } from '@/lib/auth'
+import { API_URL, apiFetch, apiResponse, formatBytes, formatDate } from '@/lib/api'
 import { createPlyr, ensurePlyr } from '@/lib/plyr'
 import { getPreviewKind, officeViewerUrl } from '@/lib/preview'
 import type { FileItem, FolderItem } from '@/data/drive-data'
@@ -25,7 +24,6 @@ import { useDriveLayoutActions } from '@/layouts/DriveLayout'
 
 type BackendFile = { id: string; name: string; mimeType: string; sizeBytes: string; createdAt: string; folderId?: string | null; connectedAccount?: { email: string; provider: string }; folder?: { id: string; name: string } | null }
 type BackendFolder = { id: string; name: string; color: string; iconUrl?: string | null; parentId?: string | null; providerFolderId?: string | null; updatedAt: string }
-type ConnectedAccount = { id: string; provider: string; email: string; displayName?: string | null; status: string }
 
 const sizeActiveClasses: Record<FolderSizeScale, string> = {
   xs: 'bg-white text-slate-800 dark:bg-red-500/20 dark:text-red-300 dark:border-red-500/30 shadow-sm dark:shadow-none',
@@ -147,8 +145,7 @@ export function AllFilesPage() {
     const v = localStorage.getItem('9drive:folder-size')
     return (v === 'xs' || v === 'sm' || v === 'md' || v === 'lg') ? v : 'md'
   })
-  const { setHeaderActions } = useDriveLayoutActions()
-  const [connectedAccounts, setConnectedAccounts] = useState<ConnectedAccount[]>([])
+  const { setHeaderActions, accounts: connectedAccounts } = useDriveLayoutActions()
   const [selectedTargetAccountId, setSelectedTargetAccountId] = useState('')
 
   function changeFolderSize(scale: FolderSizeScale) {
@@ -269,18 +266,6 @@ export function AllFilesPage() {
     const request = shouldLoadFolders ? loadAll(page) : loadFiles(page)
     request.catch((error) => setMessage(error instanceof Error ? error.message : 'Failed to load files'))
   }, [filtersKey, page])
-
-  useEffect(() => {
-    async function loadConnectedAccounts() {
-      try {
-        const data = await apiFetch<{ accounts: ConnectedAccount[] }>('/connected-accounts')
-        setConnectedAccounts(data.accounts || [])
-      } catch (error) {
-        console.error('Failed to load connected accounts:', error)
-      }
-    }
-    loadConnectedAccounts()
-  }, [])
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -496,8 +481,7 @@ export function AllFilesPage() {
 
   async function downloadFile() {
     if (!activeFile?.id) return
-    const response = await fetch(`${API_URL}/files/${activeFile.id}/download`, { headers: { Authorization: `Bearer ${getAccessToken()}` } })
-    if (!response.ok) throw new Error('Download failed')
+    const response = await apiResponse(`/files/${activeFile.id}/download`)
     const blob = await response.blob()
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
@@ -513,15 +497,10 @@ export function AllFilesPage() {
     if (selectedIds.length === 0) return
     setMessage('')
     try {
-      const response = await fetch(`${API_URL}/files/batch-download`, {
+      const response = await apiResponse('/files/batch-download', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${getAccessToken()}`
-        },
-        body: JSON.stringify({ fileIds: selectedIds })
+        body: JSON.stringify({ fileIds: selectedIds }),
       })
-      if (!response.ok) throw new Error('Failed to download ZIP file')
       const blob = await response.blob()
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
@@ -833,8 +812,8 @@ export function AllFilesPage() {
             >
               <option value="">Automatic (Default)</option>
               {connectedAccounts.map((account) => (
-                <option key={account.id} value={account.id}>
-                  {account.email || account.displayName || account.id} ({account.provider === 's3' ? 'S3' : 'Google Drive'})
+                <option key={account.id} value={account.id} disabled={account.needsReconnect}>
+                  {account.email || account.displayName || account.id} ({account.provider === 's3' ? 'S3' : 'Google Drive'}){account.needsReconnect ? ' — Sign in again' : ''}
                 </option>
               ))}
             </select>

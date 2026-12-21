@@ -2,6 +2,7 @@ import type { ConnectedAccount, UploadSession } from '@prisma/client'
 import { google, type drive_v3 } from 'googleapis'
 import { decryptText } from '../../utils/crypto.js'
 import { getAuthedGoogleClient } from '../google/google.service.js'
+import { GoogleReconnectError } from '../google/google-reconnect.js'
 import { folderChanged, googleOffset, googleUploadUri, UploadError } from './browser-upload.protocol.js'
 
 export const uploadMarker = '9driveUploadId'
@@ -35,7 +36,7 @@ export async function googleUploadRequest<T>(request: () => Promise<T>, missing?
     if (response?.status === 404 && missing === 'object') return null
     if (response?.status === 404 && missing === 'folder') throw folderChanged()
     if (response?.status === 409 && missing === 'conflict') return null
-    if (error instanceof UploadError) throw error
+    if (error instanceof UploadError || error instanceof GoogleReconnectError) throw error
     throw googleFailure(response?.status, response?.data)
   }
 }

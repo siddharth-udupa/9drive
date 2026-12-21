@@ -32,14 +32,32 @@ async function refreshAccessToken(refreshToken: string) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ refreshToken }),
   })
-  if (!response.ok) return false
+  if (response.status === 401) return false
+  if (!response.ok) throw await responseError(response)
   const data = await response.json() as { accessToken: string }
   if (getRefreshToken() !== refreshToken) return false
   setAccessToken(data.accessToken)
   return true
 }
 
-export async function apiFetch<T>(path: string, options: ApiOptions = {}): Promise<T> {
+let pendingRefresh: { token: string; result: Promise<boolean> } | undefined
+
+function refreshOnce(token: string) {
+  if (pendingRefresh?.token !== token) {
+    const result = refreshAccessToken(token).finally(() => {
+      if (pendingRefresh?.result === result) pendingRefresh = undefined
+    })
+    pendingRefresh = { token, result }
+  }
+  return pendingRefresh.result
+}
+
+async function responseError(response: Response) {
+  const error = await response.json().catch(() => null)
+  return new ApiError(response.status, error?.message ?? (response.statusText || 'Request failed'), error?.code)
+}
+
+export async function apiResponse(path: string, options: ApiOptions = {}): Promise<Response> {
   const { onUploadProgress, uploadTimeoutMs, skipAuth, retry, ...init } = options
   init.signal?.throwIfAborted()
   const headers = new Headers(init.headers)
@@ -56,17 +74,25 @@ export async function apiFetch<T>(path: string, options: ApiOptions = {}): Promi
   } else {
     response = await fetch(url, { ...init, headers })
   }
-  if (response.status === 401 && retry !== false && !skipAuth && !init.signal?.aborted && refreshToken && getRefreshToken() === refreshToken
-    && ((getAccessToken() && token !== getAccessToken()) || await refreshAccessToken(refreshToken))) {
-    return apiFetch<T>(path, { ...options, retry: false })
-  }
+  if (response.ok) return response
 
-  if (!response.ok) {
-    const error = await response.json().catch(() => null)
-    if (response.status === 401 && !skipAuth && !init.signal?.aborted && getRefreshToken() === refreshToken) clearAuthSession()
-    throw new ApiError(response.status, error?.message ?? (response.statusText || 'Request failed'), error?.code)
+  const error = await responseError(response)
+  const authFailure = response.status === 401 && ['AUTH_REQUIRED', 'AUTH_INVALID_TOKEN', 'AUTH_SESSION_EXPIRED'].includes(error.code ?? '')
+  if (authFailure && !skipAuth && !init.signal?.aborted && getRefreshToken() === refreshToken) {
+    if (retry !== false && refreshToken && error.code !== 'AUTH_SESSION_EXPIRED'
+      && ((getAccessToken() && token !== getAccessToken()) || await refreshOnce(refreshToken))) {
+      return apiResponse(path, { ...options, retry: false })
+    }
+    if (!init.signal?.aborted && getRefreshToken() === refreshToken && getAccessToken() === token) clearAuthSession()
   }
+  if (!skipAuth && error.code === 'GOOGLE_DRIVE_RECONNECT_REQUIRED') {
+    window.dispatchEvent(new Event('9drive:storage-changed'))
+  }
+  throw error
+}
 
+export async function apiFetch<T>(path: string, options: ApiOptions = {}): Promise<T> {
+  const response = await apiResponse(path, options)
   return response.json() as Promise<T>
 }
 

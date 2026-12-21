@@ -71,6 +71,7 @@ export async function completeGoogleOAuth(input: z.infer<typeof oauthCompletionS
       tokenExpiresAt: new Date(tokens.expiry_date ?? Date.now() + 3600_000),
       scopes: state.providerConfig.scopes as string[],
       status: 'connected',
+      lastError: null,
     },
   }
 }

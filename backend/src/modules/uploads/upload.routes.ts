@@ -8,6 +8,7 @@ import { env } from '../../config/env.js'
 import { prisma } from '../../config/prisma.js'
 import { requireAuth, type AuthRequest } from '../../middleware/auth.middleware.js'
 import { ensureGoogleAppFolder, getAuthedGoogleClient, syncGoogleQuota } from '../google/google.service.js'
+import { GoogleReconnectError } from '../google/google-reconnect.js'
 import { buildS3ObjectKey, getS3ConfigForAccount, syncS3Quota, uploadS3Object } from '../s3/s3.service.js'
 import { createAuditLog } from '../../utils/audit.js'
 import { lockUploadRouting, providerFolderForAccount, selectAccount } from './upload-routing.service.js'
@@ -177,8 +178,9 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
         else syncQuotaInBackground(account.id, session.id)
       } catch (error) {
         const cause = sizeError ?? error
-        const code = cause instanceof UploadError ? cause.code : 'UPLOAD_FAILED'
-        const message = cause instanceof UploadError ? cause.message : 'Storage could not complete this upload.'
+        const known = cause instanceof UploadError || cause instanceof GoogleReconnectError
+        const code = known ? cause.code : 'UPLOAD_FAILED'
+        const message = known ? cause.message : 'Storage could not complete this upload.'
         if (sessionId) await prisma.uploadSession.update({ where: { id: sessionId }, data: { status: 'failed', errorMessage: message } }).catch(() => undefined)
         failed.push({ fileName, code, message })
       } finally {
@@ -342,6 +344,7 @@ uploadRouter.get('/resumable/status/:id', requireAuth, async (req: AuthRequest, 
 
     return res.json({ status: 'uploading', offset: '0' })
   } catch (error) {
+    if (error instanceof GoogleReconnectError) return next(error)
     return res.json({ status: 'failed', offset: '0' })
   }
 })

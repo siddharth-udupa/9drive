@@ -27,7 +27,7 @@ import { Input } from '@/components/ui/input'
 import { apiFetch, formatBytes } from '@/lib/api'
 import { UploadProvider, useUpload } from '@/context/UploadContext'
 import { UploadProgressPanel } from '@/components/drive/UploadProgressPanel'
-import { clearAuthSession, getStoredUser, updateStoredUser, type AuthUser } from '@/lib/auth'
+import { clearAuthSession, getStoredUser, type AuthUser } from '@/lib/auth'
 import { getGravatarUrl } from '@/lib/gravatar'
 import { cn } from '@/lib/utils'
 
@@ -54,8 +54,8 @@ type StorageBreakdown = {
   document: string
 }
 
-function SystemInfoDropdown({ storage }: { storage: any }) {
-  const activeGoogle = storage?.accounts?.filter((a: any) => a.provider === 'google_drive' && a.status === 'connected') ?? []
+function SystemInfoDropdown({ accounts }: { accounts: ConnectedAccount[] }) {
+  const activeGoogle = accounts.filter((account) => account.provider === 'google_drive' && !account.needsReconnect)
 
   return (
     <div className="glass-popover absolute right-0 top-12 z-50 w-[min(calc(100vw-2rem),22rem)] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl shadow-slate-950/15">
@@ -74,7 +74,7 @@ function SystemInfoDropdown({ storage }: { storage: any }) {
                 {activeGoogle.length} Connected
               </span>
             </div>
-            {activeGoogle.map((acc: any) => (
+            {activeGoogle.map((acc) => (
               <p key={acc.id} className="text-[11px] text-slate-500 truncate px-2.5">— {acc.email}</p>
             ))}
           </div>
@@ -186,13 +186,23 @@ function Sidebar({ onNavigate, user, storage, breakdown, onLogout }: { onNavigat
   )
 }
 
-type ConnectedAccount = {
+export type ConnectedAccount = {
   id: string
   email: string
   provider: string
+  displayName?: string | null
+  status: string
+  needsReconnect: boolean
+  storageAccount: {
+    totalBytes: string | null
+    usedBytes: string
+    availableBytes: string | null
+    lastSyncedAt: string | null
+  } | null
 }
 
 export type DriveLayoutContext = {
+  accounts: ConnectedAccount[]
   setHeaderActions: (actions: ReactNode) => void
 }
 
@@ -211,7 +221,7 @@ function DriveLayoutContent() {
   const [searchParams] = useSearchParams()
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [searchValue, setSearchValue] = useState(searchParams.get('q') ?? '')
-  const [user, setUser] = useState<AuthUser | null>(getStoredUser())
+  const user = getStoredUser()
   const [storage, setStorage] = useState<StorageSummary | null>(null)
   const [breakdown, setBreakdown] = useState<StorageBreakdown>({ photo: '0', video: '0', document: '0' })
   const [infoOpen, setInfoOpen] = useState(false)
@@ -225,6 +235,8 @@ function DriveLayoutContent() {
 
   // Advanced search states
   const [accounts, setAccounts] = useState<ConnectedAccount[]>([])
+  const [accountsError, setAccountsError] = useState('')
+  const reconnectEmails = accounts.filter((account) => account.needsReconnect).map((account) => account.email)
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [filterKind, setFilterKind] = useState(searchParams.get('kind') ?? '')
   const [filterAccountId, setFilterAccountId] = useState(searchParams.get('accountId') ?? '')
@@ -268,12 +280,15 @@ function DriveLayoutContent() {
     ])
   }
 
-  async function loadConnectedAccounts() {
+  async function loadConnectedAccounts(signal: AbortSignal) {
     try {
-      const data = await apiFetch<{ accounts: ConnectedAccount[] }>('/connected-accounts')
+      const data = await apiFetch<{ accounts: ConnectedAccount[] }>('/connected-accounts', { signal })
+      if (signal.aborted) return
       setAccounts(data.accounts)
+      setAccountsError('')
     } catch (e) {
-      console.error('Failed to load accounts for filter dropdown', e)
+      if (signal.aborted) return
+      setAccountsError(e instanceof Error ? e.message : 'Failed to load storage accounts.')
     }
   }
 
@@ -363,16 +378,19 @@ function DriveLayoutContent() {
   }
 
   useEffect(() => {
-    apiFetch<{ user: AuthUser }>('/auth/me')
-      .then((data) => {
-        setUser(data.user)
-        updateStoredUser(data.user)
-      })
-      .catch(() => undefined)
-    loadSidebarStats().catch(() => undefined)
-    loadConnectedAccounts().catch(() => undefined)
-    window.addEventListener('9drive:storage-changed', loadSidebarStats)
-    return () => window.removeEventListener('9drive:storage-changed', loadSidebarStats)
+    let request: AbortController | undefined
+    function refreshStorage() {
+      request?.abort()
+      request = new AbortController()
+      loadSidebarStats().catch(() => undefined)
+      void loadConnectedAccounts(request.signal)
+    }
+    refreshStorage()
+    window.addEventListener('9drive:storage-changed', refreshStorage)
+    return () => {
+      request?.abort()
+      window.removeEventListener('9drive:storage-changed', refreshStorage)
+    }
   }, [])
 
   useEffect(() => {
@@ -419,7 +437,7 @@ function DriveLayoutContent() {
                     <Bell className="h-5 w-5" />
                     {!infoOpen ? <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-blue-600" /> : null}
                   </Button>
-                  {infoOpen ? <SystemInfoDropdown storage={storage} /> : null}
+                  {infoOpen ? <SystemInfoDropdown accounts={accounts} /> : null}
                 </div>
               </div>
             </div>
@@ -504,10 +522,20 @@ function DriveLayoutContent() {
                 <Bell className="h-5 w-5" />
                 {!infoOpen ? <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-blue-600" /> : null}
               </Button>
-              {infoOpen ? <SystemInfoDropdown storage={storage} /> : null}
+              {infoOpen ? <SystemInfoDropdown accounts={accounts} /> : null}
             </div>
           </header>
-          <Outlet context={{ setHeaderActions } satisfies DriveLayoutContext} />
+          {accountsError && <p role="alert" className="mt-4 rounded-xl bg-red-50 p-3 text-sm text-red-700">{accountsError}</p>}
+          {reconnectEmails.length > 0 && (
+            <div role="alert" className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100">
+              <p className="font-semibold">Sign in to Google Drive again</p>
+              <p className="mt-1 break-words">Access expired or was revoked for {reconnectEmails.join(', ')}. Google access can expire after 7 days while the app is in testing.</p>
+              {location.pathname === '/settings'
+                ? <p className="mt-1">Choose Connect Drive and sign in with each account listed above.</p>
+                : <NavLink className="mt-1 inline-block font-semibold underline" to="/settings">Reconnect in Settings</NavLink>}
+            </div>
+          )}
+          <Outlet context={{ setHeaderActions, accounts } satisfies DriveLayoutContext} />
         </section>
       </div>
 

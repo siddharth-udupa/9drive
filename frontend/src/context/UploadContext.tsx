@@ -230,7 +230,7 @@ export function UploadProvider({ userId, children }: { userId: string; children:
     } catch (error) {
       if (controller.signal.aborted) return
       if (!job.record.sessionId && error instanceof ApiError && ([400, 404, 413].includes(error.status)
-        || error.code === 'NO_ACCOUNT_WITH_ENOUGH_SPACE' || error.code === 'UPLOAD_RECONNECT_ACCOUNT')) {
+        || error.code === 'NO_ACCOUNT_WITH_ENOUGH_SPACE' || error.code === 'UPLOAD_RECONNECT_ACCOUNT' || error.code === 'GOOGLE_DRIVE_RECONNECT_REQUIRED')) {
         jobs.current.delete(id)
         await removePendingUpload(id)
         patch(id, { status: 'canceled', hasFile: false, percent: 0 })

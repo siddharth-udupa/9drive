@@ -6,6 +6,7 @@ import { env } from '../../config/env.js'
 import { requireAuth, type AuthRequest } from '../../middleware/auth.middleware.js'
 import { hashToken, randomToken } from '../../utils/crypto.js'
 import { getAuthedGoogleClient, syncGoogleQuota } from '../google/google.service.js'
+import { GoogleReconnectError } from '../google/google-reconnect.js'
 import { syncGoogleAppFolderFiles } from '../google/google-file-sync.service.js'
 import { deleteS3Object, syncS3Quota, createS3Client, getS3ConfigForAccount } from '../s3/s3.service.js'
 import { streamProviderFile } from './stream-file.js'
@@ -345,6 +346,7 @@ fileRouter.post('/:id/public-permission', requireAuth, async (req: AuthRequest, 
     const metadata = await drive.files.get({ fileId: file.providerFileId, fields: 'webViewLink,webContentLink' })
     return res.json({ status: 'ok', url: metadata.data.webViewLink ?? metadata.data.webContentLink })
   } catch (error: any) {
+    if (error instanceof GoogleReconnectError) return next(error)
     if (error instanceof Error && /prisma\.|invocation in/i.test(error.message)) {
       return res.status(404).json({ code: 'NOT_FOUND', message: 'The requested file was not found.' })
     }

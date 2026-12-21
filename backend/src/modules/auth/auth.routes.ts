@@ -8,6 +8,7 @@ import { hashToken, randomToken } from '../../utils/crypto.js'
 import { normalizeEmail } from '../../utils/email.js'
 import { signAccessToken } from '../../utils/jwt.js'
 import { syncGoogleQuota } from '../google/google.service.js'
+import { needsGoogleReconnect } from '../google/google-reconnect.js'
 import { completeGoogleOAuth, googleOAuthCallback, oauthChallengeSchema, oauthCompletionSchema, startGoogleOAuth } from '../google/google-oauth-flow.js'
 
 export const authRouter = Router()
@@ -93,7 +94,7 @@ authRouter.post('/google/complete', async (req, res, next) => {
       const existingUser = await db.user.findUnique({ where: { email: connection.email } })
       const linked = existingUser ? await db.connectedAccount.findFirst({ where: { ...accountFilter, userId: existingUser.id } }) : null
       if (existingUser && !linked) return { error: 'link_required' } as const
-      const refreshTokenEncrypted = google.refreshTokenEncrypted ?? linked?.refreshTokenEncrypted
+      const refreshTokenEncrypted = google.refreshTokenEncrypted ?? (linked && !needsGoogleReconnect(linked) ? linked.refreshTokenEncrypted : null)
       if (!refreshTokenEncrypted) return { error: 'consent_required' } as const
       const verified = { emailVerifiedAt: new Date() }
       const name = connection.displayName || connection.email.split('@')[0] || 'Google User'

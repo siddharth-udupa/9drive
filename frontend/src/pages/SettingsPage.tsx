@@ -4,12 +4,12 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { DummyModal } from '@/components/drive/DummyModal'
 import { PageHeader } from '@/components/drive/PageHeader'
+import { useDriveLayoutActions, type ConnectedAccount } from '@/layouts/DriveLayout'
 import { apiFetch, formatBytes } from '@/lib/api'
 import { openGoogleOAuth } from '@/lib/google-oauth'
 import { getGravatarUrl } from '@/lib/gravatar'
 import { getStoredUser } from '@/lib/auth'
 
-type ConnectedAccount = { id: string; provider: string; email: string; displayName?: string | null; status: string; storageAccount?: { totalBytes: string | null; usedBytes: string; availableBytes: string | null; lastSyncedAt: string | null } | null }
 
 function providerLabel(provider: string) {
   if (provider === 's3') return 'S3 Storage'
@@ -28,7 +28,7 @@ function availableLabel(account: ConnectedAccount) {
 
 export function SettingsPage() {
   const user = getStoredUser()
-  const [accounts, setAccounts] = useState<ConnectedAccount[]>([])
+  const { accounts } = useDriveLayoutActions()
   const [message, setMessage] = useState('')
   const [connecting, setConnecting] = useState(false)
   const [s3Open, setS3Open] = useState(false)
@@ -153,9 +153,6 @@ export function SettingsPage() {
   const selectedAccount = accounts.find((account) => account.id === selectedAccountId) ?? accounts[0] ?? null
 
   async function load() {
-    const data = await apiFetch<{ accounts: ConnectedAccount[] }>('/connected-accounts')
-    setAccounts(data.accounts)
-
     try {
       const configData = await apiFetch<{ exists: boolean; clientId: string; redirectUri: string; hasSecret: boolean; defaultRedirectUri: string }>('/system/google-config')
       if (configData.exists) {
@@ -191,9 +188,7 @@ export function SettingsPage() {
     function onMessage(event: MessageEvent) {
       if (event.origin !== window.location.origin || event.data?.type !== 'GOOGLE_CONNECTED') return
       setMessage(event.data.status === 'success' ? 'Google Drive connected.' : 'Google Drive connection failed.')
-      load().then(() => {
-        window.dispatchEvent(new Event('9drive:storage-changed'))
-      }).catch(() => undefined)
+      window.dispatchEvent(new Event('9drive:storage-changed'))
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
@@ -218,10 +213,12 @@ export function SettingsPage() {
 
   async function sync(accountId: string) {
     setSyncingAccountId(accountId)
+    setMessage('')
     try {
       await apiFetch(`/connected-accounts/${accountId}/sync-quota`, { method: 'POST' })
-      await load()
       window.dispatchEvent(new Event('9drive:storage-changed'))
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Failed to sync storage quota.')
     } finally {
       setSyncingAccountId(null)
     }
@@ -235,7 +232,6 @@ export function SettingsPage() {
       await apiFetch(`/connected-accounts/${accountToDisconnect.id}`, { method: 'DELETE' })
       setAccountToDisconnect(null)
       setMessage('Storage account disconnected.')
-      await load()
       window.dispatchEvent(new Event('9drive:storage-changed'))
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Failed to disconnect Google Drive account')
@@ -253,7 +249,6 @@ export function SettingsPage() {
       setS3Open(false)
       setS3Form({ name: '', bucket: '', region: 'us-east-1', endpoint: '', accessKeyId: '', secretAccessKey: '', forcePathStyle: false, quotaBytes: '' })
       setMessage('S3 storage connected.')
-      await load()
       window.dispatchEvent(new Event('9drive:storage-changed'))
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Failed to connect S3 storage')
@@ -310,11 +305,16 @@ export function SettingsPage() {
             <h2 className="text-[16px] font-bold">Connected Storage Accounts</h2>
             <div className="mt-3.5 grid gap-3">
               {accounts.length === 0 ? <p className="text-xs text-slate-500">No connected storage account yet.</p> : <>
-                <label className="grid gap-1.5 text-xs font-semibold text-slate-500">Choose Account<select className="h-10 rounded-xl border border-slate-200 bg-white px-3 text-sm focus:outline-none" value={selectedAccount?.id ?? ''} onChange={(event) => setSelectedAccountId(event.target.value)}>{accounts.map((account) => <option key={account.id} value={account.id}>{providerLabel(account.provider)} - {account.displayName || account.email} ({account.status})</option>)}</select></label>
+                <label className="grid gap-1.5 text-xs font-semibold text-slate-500">Choose Account<select className="h-10 rounded-xl border border-slate-200 bg-white px-3 text-sm focus:outline-none" value={selectedAccount?.id ?? ''} onChange={(event) => setSelectedAccountId(event.target.value)}>{accounts.map((account) => <option key={account.id} value={account.id}>{providerLabel(account.provider)} - {account.displayName || account.email} ({account.needsReconnect ? 'Sign in again' : account.status})</option>)}</select></label>
                 {selectedAccount ? <div className="rounded-xl bg-slate-50 p-3 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                    <div className="min-w-0"><p className="break-all font-semibold text-sm">{selectedAccount.displayName || selectedAccount.email}</p><p className="text-xs text-slate-500 mt-0.5">{providerLabel(selectedAccount.provider)} · {selectedAccount.status}</p></div>
-                    <div className="grid grid-cols-2 gap-2 sm:flex"><Button className="w-full" size="sm" variant="outline" onClick={() => sync(selectedAccount.id)} disabled={syncingAccountId === selectedAccount.id}><RefreshCw className={syncingAccountId === selectedAccount.id ? 'h-4 w-4 animate-spin' : 'h-4 w-4'} />{syncingAccountId === selectedAccount.id ? 'Syncing...' : 'Sync'}</Button><Button className="w-full" size="sm" variant="danger" onClick={() => setAccountToDisconnect(selectedAccount)}><Trash2 className="h-4 w-4" />Disconnect</Button></div>
+                    <div className="min-w-0"><p className="break-all font-semibold text-sm">{selectedAccount.displayName || selectedAccount.email}</p><p className="text-xs text-slate-500 mt-0.5">{providerLabel(selectedAccount.provider)} · {selectedAccount.needsReconnect ? 'Sign in again' : selectedAccount.status}</p></div>
+                    <div className="grid grid-cols-2 gap-2 sm:flex">
+                      {selectedAccount.needsReconnect
+                        ? <Button size="sm" onClick={connectDrive} disabled={connecting}>Reconnect</Button>
+                        : <Button className="w-full" size="sm" variant="outline" onClick={() => sync(selectedAccount.id)} disabled={syncingAccountId === selectedAccount.id}><RefreshCw className={syncingAccountId === selectedAccount.id ? 'h-4 w-4 animate-spin' : 'h-4 w-4'} />{syncingAccountId === selectedAccount.id ? 'Syncing...' : 'Sync'}</Button>}
+                      <Button className="w-full" size="sm" variant="danger" onClick={() => setAccountToDisconnect(selectedAccount)}><Trash2 className="h-4 w-4" />Disconnect</Button>
+                    </div>
                   </div>
                   <div className="mt-3 grid grid-cols-3 gap-2 text-center text-xs">
                     <div className="rounded-xl bg-white dark:bg-slate-950 p-2 border border-slate-100 dark:border-slate-800"><p className="font-extrabold text-slate-950">{formatBytes(selectedAccount.storageAccount?.usedBytes)}</p><p className="mt-0.5 text-[10px] text-slate-500">Used</p></div>

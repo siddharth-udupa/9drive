@@ -3,7 +3,8 @@ import { z } from 'zod'
 import { prisma } from '../../config/prisma.js'
 import { requireAuth, type AuthRequest } from '../../middleware/auth.middleware.js'
 import { encryptText, randomToken } from '../../utils/crypto.js'
-import { syncGoogleQuota } from '../google/google.service.js'
+import { getAuthedGoogleClient, syncGoogleQuota } from '../google/google.service.js'
+import { needsGoogleReconnect } from '../google/google-reconnect.js'
 import { completeGoogleOAuth, googleOAuthCallback, oauthChallengeSchema, oauthCompletionSchema, startGoogleOAuth } from '../google/google-oauth-flow.js'
 import { syncS3Quota, testS3Connection, validateS3Address } from '../s3/s3.service.js'
 
@@ -27,25 +28,27 @@ async function syncQuotaForAccount(account: { id: string; provider: string }) {
 
 connectedAccountRouter.get('/', requireAuth, async (req: AuthRequest, res, next) => {
   try {
-    const accounts = await prisma.connectedAccount.findMany({
+    const listAccounts = () => prisma.connectedAccount.findMany({
       where: { userId: req.user!.id, status: 'connected' },
       include: { storageAccount: true },
       orderBy: { createdAt: 'desc' },
     })
-    const missingQuota = accounts.filter((account) => !account.storageAccount?.lastSyncedAt)
-    for (const account of missingQuota) await syncQuotaForAccount(account).catch(() => undefined)
-
-    const syncedAccounts = missingQuota.length > 0
-      ? await prisma.connectedAccount.findMany({
-        where: { userId: req.user!.id, status: 'connected' },
-        include: { storageAccount: true },
-        orderBy: { createdAt: 'desc' },
-      })
-      : accounts
+    const accounts = await listAccounts()
+    // Check expired access tokens even when the dashboard has a cached quota.
+    // Only a rejected refresh grant marks a Drive as needing sign-in.
+    const checks = accounts.filter((account) => !needsGoogleReconnect(account) && (
+      !account.storageAccount?.lastSyncedAt ||
+      (account.provider === 'google_drive' && account.tokenExpiresAt && account.tokenExpiresAt <= new Date())
+    ))
+    await Promise.allSettled(checks.map((account) => account.storageAccount?.lastSyncedAt
+      ? getAuthedGoogleClient(account)
+      : syncQuotaForAccount(account)))
+    const syncedAccounts = checks.length ? await listAccounts() : accounts
 
     return res.json({
       accounts: syncedAccounts.map(({ accessTokenEncrypted: _a, refreshTokenEncrypted: _r, storageAccount, ...account }) => ({
         ...account,
+        needsReconnect: needsGoogleReconnect(account),
         storageAccount: storageAccount ? {
           ...storageAccount,
           totalBytes: storageAccount.totalBytes?.toString() ?? null,
@@ -178,7 +181,7 @@ connectedAccountRouter.post('/google/complete', requireAuth, async (req: AuthReq
     const identity = { userId, provider: 'google_drive', providerAccountId }
     const account = await prisma.$transaction(async (db) => {
       const existing = await db.connectedAccount.findUnique({ where: { userId_provider_providerAccountId: identity } })
-      const refreshTokenEncrypted = google.refreshTokenEncrypted ?? existing?.refreshTokenEncrypted
+      const refreshTokenEncrypted = google.refreshTokenEncrypted ?? (existing && !needsGoogleReconnect(existing) ? existing.refreshTokenEncrypted : null)
       if (!refreshTokenEncrypted) return null
       const data = { ...connection, refreshTokenEncrypted }
       const account = await db.connectedAccount.upsert({

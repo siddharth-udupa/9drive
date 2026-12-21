@@ -3,12 +3,12 @@ import { CheckCircle, Cloud, Database, Filter, Gauge, Link2, RefreshCw } from 'l
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { PageHeader } from '@/components/drive/PageHeader'
+import { useDriveLayoutActions, type ConnectedAccount } from '@/layouts/DriveLayout'
 import { apiFetch, formatBytes } from '@/lib/api'
 import { openGoogleOAuth } from '@/lib/google-oauth'
 import { cn } from '@/lib/utils'
 
 type StorageSummary = { totalBytes: string; usedBytes: string; availableBytes: string }
-type ConnectedAccount = { id: string; email: string; displayName?: string | null; provider: string; status: string; storageAccount?: { totalBytes: string | null; usedBytes: string; availableBytes: string | null; lastSyncedAt: string | null } | null }
 type RoutingMode = 'most_available' | 'round_robin' | 'priority'
 const routingLabels = { most_available: 'Most available', round_robin: 'Round robin', priority: 'Priority order' }
 type RoutingPolicy = { mode: RoutingMode; priorityAccountIds: string[]; roundRobinCursor: number }
@@ -47,7 +47,7 @@ function statusColor(percent: number) {
 
 export function QuotaTrackerPage() {
   const [summary, setSummary] = useState<StorageSummary | null>(null)
-  const [accounts, setAccounts] = useState<ConnectedAccount[]>([])
+  const { accounts } = useDriveLayoutActions()
   const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicy | null>(null)
   const [savingPolicy, setSavingPolicy] = useState(false)
   const [message, setMessage] = useState('')
@@ -56,20 +56,21 @@ export function QuotaTrackerPage() {
   const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null)
 
   async function load() {
-    const [summaryData, accountData, policyData] = await Promise.all([
+    const [summaryData, policyData] = await Promise.all([
       apiFetch<StorageSummary>('/storage/summary'),
-      apiFetch<{ accounts: ConnectedAccount[] }>('/connected-accounts'),
       apiFetch<{ policy: RoutingPolicy }>('/storage/routing-policy'),
     ])
     setSummary(summaryData)
-    setAccounts(accountData.accounts)
     setRoutingPolicy(policyData.policy)
   }
 
   async function refresh() {
     setRefreshing(true)
     try {
+      window.dispatchEvent(new Event('9drive:storage-changed'))
       await load()
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Failed to refresh storage quota.')
     } finally {
       setRefreshing(false)
     }
@@ -81,13 +82,14 @@ export function QuotaTrackerPage() {
 
   useEffect(() => {
     if (!autoRefresh) return
-    const timer = window.setInterval(() => load().catch(() => undefined), 35_000)
+    const timer = window.setInterval(refresh, 35_000)
     return () => window.clearInterval(timer)
   }, [autoRefresh])
 
   useEffect(() => {
     function onMessage(event: MessageEvent) {
       if (event.origin !== window.location.origin || event.data?.type !== 'GOOGLE_CONNECTED') return
+      window.dispatchEvent(new Event('9drive:storage-changed'))
       setMessage(event.data.status === 'success' ? 'Google Drive connected.' : 'Google Drive connection failed.')
       load().catch(() => undefined)
     }
@@ -104,15 +106,19 @@ export function QuotaTrackerPage() {
       await openGoogleOAuth('connect', popup ?? window)
     } catch (e) {
       if (popup) popup.close()
-      console.error('Failed to start Google Drive connection from Quota Tracker', e)
+      setMessage(e instanceof Error ? e.message : 'Failed to start Google Drive connection.')
     }
   }
 
   async function sync(accountId: string) {
     setSyncingAccountId(accountId)
+    setMessage('')
     try {
       await apiFetch(`/connected-accounts/${accountId}/sync-quota`, { method: 'POST' })
+      window.dispatchEvent(new Event('9drive:storage-changed'))
       await load()
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Failed to sync storage quota.')
     } finally {
       setSyncingAccountId(null)
     }
@@ -205,7 +211,9 @@ export function QuotaTrackerPage() {
                   <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-blue-600 text-white"><ProviderIcon provider={account.provider} /></div>
                   <div><h2 className="font-extrabold">{providerLabel(account.provider)}</h2><p className="text-sm text-slate-500">{account.email}</p></div>
                 </div>
-                <div className="flex gap-2"><Button variant="outline" size="icon" onClick={() => sync(account.id)} disabled={syncingAccountId === account.id}><RefreshCw className={syncingAccountId === account.id ? 'h-5 w-5 animate-spin' : 'h-5 w-5'} /></Button></div>
+                {account.needsReconnect
+                  ? <Button size="sm" onClick={connectDrive}>Reconnect</Button>
+                  : <Button variant="outline" size="icon" aria-label="Sync quota" onClick={() => sync(account.id)} disabled={syncingAccountId === account.id}><RefreshCw className={syncingAccountId === account.id ? 'h-5 w-5 animate-spin' : 'h-5 w-5'} /></Button>}
               </div>
               <div className="mt-6">
                 <div className="mb-2 flex items-center justify-between text-sm">

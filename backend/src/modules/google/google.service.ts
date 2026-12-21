@@ -2,20 +2,46 @@ import { google, type drive_v3 } from 'googleapis'
 import type { ConnectedAccount, ProviderConfig } from '@prisma/client'
 import { prisma } from '../../config/prisma.js'
 import { decryptText, encryptText } from '../../utils/crypto.js'
+import { GoogleReconnectError, googleReconnectCode, needsGoogleReconnect } from './google-reconnect.js'
 
 const googleDriveFolderMimeType = 'application/vnd.google-apps.folder'
 const appFolderName = '9drive'
 
+// Google also refreshes credentials automatically during Drive API calls.
+class DriveOAuthClient extends google.auth.OAuth2 {
+  constructor(config: ProviderConfig, private readonly account?: ConnectedAccount) {
+    super(decryptText(config.clientIdEncrypted), decryptText(config.clientSecretEncrypted), config.redirectUri)
+  }
+
+  protected override async refreshTokenNoCache(token?: string | null) {
+    try {
+      return await super.refreshTokenNoCache(token)
+    } catch (error) {
+      const failure = error as { response?: { data?: { error?: string } } }
+      if (!this.account || failure?.response?.data?.error !== 'invalid_grant') throw error
+
+      // A refresh started before a reconnect must not invalidate the new grant.
+      const { id, refreshTokenEncrypted } = this.account
+      await prisma.connectedAccount.updateMany({
+        where: { id, status: 'connected', refreshTokenEncrypted },
+        data: { lastError: googleReconnectCode },
+      })
+      throw new GoogleReconnectError()
+    }
+  }
+}
+
 export function createOAuthClient(config: ProviderConfig) {
-  return new google.auth.OAuth2(decryptText(config.clientIdEncrypted), decryptText(config.clientSecretEncrypted), config.redirectUri)
+  return new DriveOAuthClient(config)
 }
 
 export async function getAuthedGoogleClient(account: ConnectedAccount) {
   if (account.status !== 'connected') throw new Error('Reconnect this Google Drive account in Settings.')
+  if (needsGoogleReconnect(account)) throw new GoogleReconnectError()
   if (!account.accessTokenEncrypted || !account.refreshTokenEncrypted || !account.tokenExpiresAt) throw new Error('Google account tokens are missing.')
   if (!account.providerConfigId) throw new Error('Google provider config is missing.')
   const config = await prisma.providerConfig.findUniqueOrThrow({ where: { id: account.providerConfigId } })
-  const client = createOAuthClient(config)
+  const client = new DriveOAuthClient(config, account)
   client.setCredentials({
     access_token: decryptText(account.accessTokenEncrypted),
     refresh_token: decryptText(account.refreshTokenEncrypted),
@@ -26,8 +52,8 @@ export async function getAuthedGoogleClient(account: ConnectedAccount) {
     const result = await client.refreshAccessToken()
     const credentials = result.credentials
     if (credentials.access_token) {
-      await prisma.connectedAccount.update({
-        where: { id: account.id },
+      await prisma.connectedAccount.updateMany({
+        where: { id: account.id, status: 'connected', refreshTokenEncrypted: account.refreshTokenEncrypted },
         data: {
           accessTokenEncrypted: encryptText(credentials.access_token),
           tokenExpiresAt: new Date(credentials.expiry_date ?? Date.now() + 3600_000),

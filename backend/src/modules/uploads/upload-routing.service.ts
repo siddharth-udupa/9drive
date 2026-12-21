@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client'
 import { prisma } from '../../config/prisma.js'
+import { GoogleReconnectError, needsGoogleReconnect } from '../google/google-reconnect.js'
 import { syncGoogleQuota } from '../google/google.service.js'
 import { syncS3Quota } from '../s3/s3.service.js'
 
@@ -19,15 +20,19 @@ export async function refreshStaleUploadQuotas(userId: string, accountId?: strin
   })
 
   const staleBefore = Date.now() - 5 * 60_000
-  const stale = accounts.filter((account) => (account.storageAccount?.lastSyncedAt?.getTime() ?? 0) < staleBefore)
+  const stale = accounts.filter((account) => !needsGoogleReconnect(account) && (account.storageAccount?.lastSyncedAt?.getTime() ?? 0) < staleBefore)
   await Promise.all(stale.map(async (account) => {
     try {
       if (account.provider === 's3') await syncS3Quota(account.id)
       else await syncGoogleQuota(account.id)
-    } catch {
+    } catch (error) {
+      if (error instanceof GoogleReconnectError) {
+        console.warn('[upload] Google Drive reconnect required', { accountId: account.id, code: error.code })
+        return
+      }
       console.warn('[upload] quota refresh failed', { accountId: account.id })
       await prisma.connectedAccount.updateMany({
-        where: { id: account.id, userId, status: 'connected' },
+        where: { id: account.id, userId, status: 'connected', updatedAt: account.updatedAt },
         data: { lastError: 'Storage quota refresh failed.' },
       }).catch(() => undefined)
     }
@@ -52,12 +57,13 @@ export async function selectUploadAccount(
     _sum: { sizeBytes: true },
   })
   const reservedBytes = new Map(reservations.map((row) => [row.targetConnectedAccountId, row._sum.sizeBytes ?? 0n]))
-  const eligible = accounts.map((account) => {
+  const eligible = accounts.filter((account) => !needsGoogleReconnect(account)).map((account) => {
     const available = account.storageAccount?.availableBytes
     const reserved = (reservedBytes.get(account.id) ?? 0n) + (batchReservations.get(account.id) ?? 0n)
     return { account, available: available == null ? null : available - reserved }
   }).filter(({ available }) => available === null || available >= sizeBytes)
 
+  if (eligible.length === 0 && accounts.some(needsGoogleReconnect)) throw new GoogleReconnectError()
   if (eligible.length === 0 || targetAccountId) return eligible[0]?.account ?? null
 
   const policy = await db.uploadRoutingPolicy.upsert({

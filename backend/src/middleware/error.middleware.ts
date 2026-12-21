@@ -7,6 +7,7 @@ import {
   PrismaClientValidationError,
 } from '@prisma/client/runtime/library'
 import { ZodError } from 'zod'
+import { GoogleReconnectError } from '../modules/google/google-reconnect.js'
 
 const MODEL_LABELS: Record<string, string> = {
   User: 'user',
@@ -37,6 +38,10 @@ function send(res: Response, status: number, code: string, message: string) {
 export function errorMiddleware(error: unknown, _req: Request, res: Response, next: NextFunction) {
   if (res.destroyed) return
   if (res.headersSent) return next(error)
+
+  if (error instanceof GoogleReconnectError) {
+    return send(res, 409, error.code, error.message)
+  }
 
   if (error instanceof ZodError) {
     const issue = error.issues[0]

@@ -36,8 +36,18 @@ export function setAccessToken(accessToken: string) {
   localStorage.setItem(ACCESS_TOKEN_KEY, accessToken)
 }
 
+export function subscribeToSession(listener: () => void) {
+  window.addEventListener('9drive:session-cleared', listener)
+  window.addEventListener('storage', listener)
+  return () => {
+    window.removeEventListener('9drive:session-cleared', listener)
+    window.removeEventListener('storage', listener)
+  }
+}
+
 export function clearAuthSession() {
   localStorage.removeItem(ACCESS_TOKEN_KEY)
   localStorage.removeItem(REFRESH_TOKEN_KEY)
   localStorage.removeItem(USER_KEY)
+  window.dispatchEvent(new Event('9drive:session-cleared'))
 }
