@@ -118,7 +118,7 @@ export async function cancelBrowserUpload(record: PendingUpload, signal: AbortSi
     const lookup = await startUpload(record, signal)
     if (settled(lookup)) return lookup
   }
-  return apiFetch<UploadView>(sessionPath(record), { method: 'DELETE', signal, cache: 'no-store' })
+  return retryMetadata(signal, () => apiFetch<UploadView>(sessionPath(record), { method: 'DELETE', signal, cache: 'no-store' }))
 }
 
 async function pause(attempt: number, signal: AbortSignal) {
@@ -137,7 +137,11 @@ async function pause(attempt: number, signal: AbortSignal) {
 }
 
 function isTransient(error: unknown) {
-  return !(error instanceof ApiError) || error.status >= 500 || error.status === 408 || error.status === 429 || error.code === 'UPLOAD_BUSY'
+  if (error instanceof ApiError && error.code === 'DATABASE_SCHEMA_ERROR') return false
+  return !(error instanceof ApiError) || error.status >= 500 || error.status === 408 || error.status === 429 ||
+    error.code === 'UPLOAD_BUSY' ||
+    // Older servers return a generic 400 even for transaction timeouts.
+    (error.status === 400 && error.code === 'DATABASE_ERROR')
 }
 
 // Only replay idempotent operations. Interrupted data PUTs must first be

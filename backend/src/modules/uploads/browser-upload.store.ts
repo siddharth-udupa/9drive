@@ -3,6 +3,7 @@ import type { Prisma, UploadSession } from '@prisma/client'
 import { env } from '../../config/env.js'
 import { prisma } from '../../config/prisma.js'
 import { hashToken } from '../../utils/crypto.js'
+import { retryUploadWrite, transactionOptions } from './upload-transaction.js'
 import { DRIVE_SESSION_MS, folderChanged, uploadBusy, UploadError } from './browser-upload.protocol.js'
 import { lockUploadRouting, providerFolderForAccount, refreshStaleUploadQuotas, selectUploadAccount } from './upload-routing.service.js'
 
@@ -59,7 +60,7 @@ export async function startBrowserUpload(userId: string, request: StartUpload) {
   const { targetAccountId, folderId } = request
   await refreshStaleUploadQuotas(userId, targetAccountId)
 
-  return prisma.$transaction(async (db) => {
+  return retryUploadWrite('reserve', () => prisma.$transaction(async (db) => {
     await lockUploadRouting(db, userId)
     const started = await findExisting(db)
     if (started) return started
@@ -81,7 +82,7 @@ export async function startBrowserUpload(userId: string, request: StartUpload) {
       },
       include: includeAccount,
     })
-  })
+  }, transactionOptions))
 }
 
 export async function browserSession(key: UploadKey) {
@@ -89,35 +90,41 @@ export async function browserSession(key: UploadKey) {
 }
 
 export async function withUploadOperation<T>(key: UploadKey, run: (session: BrowserSession) => Promise<T>): Promise<T> {
-  const existing = await browserSession(key)
-  if (existing.status === 'completed') return run(existing)
-
   const operationId = randomUUID()
-  const { count } = await prisma.uploadSession.updateMany({
-    where: { ...keyWhere(key), OR: [{ operationId: null }, { operationExpiresAt: { lte: new Date() } }] },
-    data: { operationId, operationExpiresAt: new Date(Date.now() + operationLeaseMs) },
-  })
-  if (!count) throw uploadBusy()
-
+  // A connection can fail just after the lease was acquired. In that case
+  // still attempt to release this ID, never the next writer's lease.
+  let release = true
   try {
-    const session = await browserSession(key)
-    if (session.operationId !== operationId) throw uploadBusy()
+    const [session] = await prisma.uploadSession.updateManyAndReturn({
+      where: {
+        ...keyWhere(key), status: { not: 'completed' },
+        OR: [{ operationId: null }, { operationExpiresAt: { lte: new Date() } }],
+      },
+      data: { operationId, operationExpiresAt: new Date(Date.now() + operationLeaseMs) },
+      include: includeAccount,
+    })
+    if (!session) {
+      release = false
+      const current = await browserSession(key)
+      if (current.status === 'completed') return run(current)
+      throw uploadBusy()
+    }
     return await run(session)
   } finally {
-    await prisma.uploadSession.updateMany({
+    if (release) await retryUploadWrite('release', () => prisma.uploadSession.updateMany({
       where: { id: key.sessionId, operationId },
       data: { operationId: null, operationExpiresAt: null },
-    }).catch(() => undefined)
+    })).catch(() => console.warn('[upload] Could not release the operation lease'))
   }
 }
 
 export async function updateUpload(session: BrowserSession, data: Prisma.UploadSessionUncheckedUpdateManyInput, db: Prisma.TransactionClient = prisma) {
-  const { count } = await db.uploadSession.updateMany({
+  const [updated] = await db.uploadSession.updateManyAndReturn({
     where: { id: session.id, status: 'uploading', operationId: session.operationId },
-    data,
+    data, include: includeAccount,
   })
-  if (!count) throw new UploadError(409, 'UPLOAD_STATE_CHANGED', 'The upload changed during this request. Check its status and retry if needed.')
-  return db.uploadSession.findUniqueOrThrow({ where: { id: session.id }, include: includeAccount })
+  if (!updated) throw new UploadError(409, 'UPLOAD_STATE_CHANGED', 'The upload changed during this request. Check its status and retry if needed.')
+  return updated
 }
 
 export async function ensureUploadReservation(session: BrowserSession) {
@@ -128,7 +135,7 @@ export async function ensureUploadReservation(session: BrowserSession) {
     await lockUploadRouting(db, session.userId)
     if (!await selectUploadAccount(db, session.userId, session.sizeBytes, account.id)) throw noSpace()
     return updateUpload(session, { reservationExpiresAt: new Date(Date.now() + DRIVE_SESSION_MS) }, db)
-  })
+  }, transactionOptions)
 }
 
 export async function claimWriter(session: BrowserSession, writerId: string, requested?: Transport) {
@@ -146,12 +153,13 @@ export async function renewWriter(key: UploadKey, writerId: string) {
   if (session.transport === 'direct' && !env.GOOGLE_DIRECT_UPLOADS) {
     throw new UploadError(409, 'UPLOAD_DIRECT_DISABLED', 'Direct transfers are paused. Retry to continue through 9Drive.')
   }
-  const { count } = await prisma.uploadSession.updateMany({
+  const [renewed] = await prisma.uploadSession.updateManyAndReturn({
     where: { ...keyWhere(key), status: 'uploading', writerId, writerExpiresAt: { gt: new Date() } },
     data: { writerExpiresAt: new Date(Date.now() + writerLeaseMs) },
+    include: includeAccount,
   })
-  if (!count) throw uploadBusy()
-  return browserSession(key)
+  if (!renewed) throw uploadBusy()
+  return renewed
 }
 
 export function requireWriter(session: BrowserSession, writerId: string) {
@@ -176,7 +184,7 @@ export async function destinationFolder(db: Prisma.TransactionClient, session: U
 type VerifiedFile = { name: string; mimeType: string; checksum: string | null }
 
 export async function recordUploadedFile(session: BrowserSession, verified: VerifiedFile) {
-  return prisma.$transaction(async (db) => {
+  return retryUploadWrite('finalize', () => prisma.$transaction(async (db) => {
     await lockUploadRouting(db, session.userId)
     await db.$queryRaw`SELECT id FROM upload_sessions WHERE id = ${session.id} FOR UPDATE`
     const current = await db.uploadSession.findUniqueOrThrow({ where: { id: session.id }, include: includeAccount })
@@ -193,7 +201,8 @@ export async function recordUploadedFile(session: BrowserSession, verified: Veri
     if (!current.expectedProviderFileId) throw new Error('Missing provider file ID for browser upload.')
 
     const identity = { userId: current.userId, connectedAccountId: account.id, provider: account.provider, providerFileId: current.expectedProviderFileId }
-    const existing = await db.file.findFirst({ where: identity })
+    const select = { id: true, name: true, sizeBytes: true } as const
+    const existing = await db.file.findFirst({ where: identity, select })
     if (current.transport === 'webdav') {
       // A dashboard upload may have claimed the name while this PUT was in flight.
       if (!folder || folder.connectedAccountId !== account.id || folder.providerFolderId !== current.providerParentId) throw folderChanged()
@@ -203,6 +212,7 @@ export async function recordUploadedFile(session: BrowserSession, verified: Veri
       })) throw new UploadError(409, 'DAV_CONFLICT', 'The destination already exists.')
     }
     const file = existing ?? await db.file.create({
+      select,
       data: {
         ...identity, folderId: current.folderId, sizeBytes: current.sizeBytes,
         name: verified.name, mimeType: verified.mimeType, checksum: verified.checksum,
@@ -218,14 +228,14 @@ export async function recordUploadedFile(session: BrowserSession, verified: Veri
       data: { availableBytes: { decrement: current.sizeBytes }, usedBytes: { increment: current.sizeBytes } },
     })
     const completed = await db.uploadSession.update({
-      where: { id: current.id }, include: includeAccount,
+      where: { id: current.id },
       data: {
         status: 'completed', completedAt: new Date(), completedFileId: file.id, googleSessionUriEncrypted: null,
         reservationExpiresAt: null, writerId: null, writerExpiresAt: null,
       },
     })
-    return { session: completed, created: true }
-  })
+    return { session: { ...completed, targetConnectedAccount: account }, created: true }
+  }, transactionOptions))
 }
 
 export async function cancelBrowserUpload(key: UploadKey) {

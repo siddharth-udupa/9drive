@@ -16,7 +16,10 @@ export async function lockUploadRouting(db: Prisma.TransactionClient, userId: st
 export async function refreshStaleUploadQuotas(userId: string, accountId?: string | null) {
   const accounts = await prisma.connectedAccount.findMany({
     where: { userId, provider: { in: ['google_drive', 's3'] }, status: 'connected', ...(accountId ? { id: accountId } : {}) },
-    include: { storageAccount: true },
+    select: {
+      id: true, provider: true, lastError: true, updatedAt: true,
+      storageAccount: { select: { lastSyncedAt: true } },
+    },
   })
 
   const staleBefore = Date.now() - 5 * 60_000
@@ -66,12 +69,12 @@ export async function selectUploadAccount(
   if (eligible.length === 0 && accounts.some(needsGoogleReconnect)) throw new GoogleReconnectError()
   if (eligible.length === 0 || targetAccountId) return eligible[0]?.account ?? null
 
-  const policy = await db.uploadRoutingPolicy.upsert({
+  // Before a user saves a routing preference, the default needs no write.
+  const policy = await db.uploadRoutingPolicy.findUnique({
     where: { userId },
-    create: { userId, mode: 'most_available', priorityAccountIds: [] },
-    update: {},
+    select: { mode: true, priorityAccountIds: true, roundRobinCursor: true },
   })
-  if (policy.mode === 'priority' || policy.mode === 'round_robin') {
+  if (policy?.mode === 'priority' || policy?.mode === 'round_robin') {
     const priority = Array.isArray(policy.priorityAccountIds) ? policy.priorityAccountIds : []
     const positions = new Map(priority.map((id, index) => [id, index]))
     const ordered = eligible.sort((a, b) => (positions.get(a.account.id) ?? priority.length) - (positions.get(b.account.id) ?? priority.length))

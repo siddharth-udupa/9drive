@@ -1,5 +1,6 @@
 import { Router } from 'express'
-import { google } from 'googleapis'
+import type { Prisma } from '@prisma/client'
+import { google } from '../google/google-client.js'
 import { z } from 'zod'
 import { prisma } from '../../config/prisma.js'
 import { env } from '../../config/env.js'
@@ -8,15 +9,11 @@ import { hashToken, randomToken } from '../../utils/crypto.js'
 import { getAuthedGoogleClient, syncGoogleQuota } from '../google/google.service.js'
 import { GoogleReconnectError } from '../google/google-reconnect.js'
 import { syncGoogleAppFolderFiles } from '../google/google-file-sync.service.js'
-import { deleteS3Object, syncS3Quota, createS3Client, getS3ConfigForAccount } from '../s3/s3.service.js'
+import { deleteS3Object, syncS3Quota } from '../s3/s3.service.js'
 import { streamProviderFile } from './stream-file.js'
-import { googleDownloadExportMimeTypes, normalizeHeaders, withExtension } from './stream-google-file.js'
-import { GetObjectCommand } from '@aws-sdk/client-s3'
-import { Readable } from 'node:stream'
-import { createAuditLog } from '../../utils/audit.js'
+import { streamZip } from './stream-zip.js'
+import { createAuditLog, logFileBatch } from '../../utils/audit.js'
 import { lockUploadRouting } from '../uploads/upload-routing.service.js'
-
-
 
 export const fileRouter = Router()
 
@@ -36,19 +33,46 @@ fileRouter.get('/preview/:token', async (req, res, next) => {
 
 fileRouter.use(requireAuth)
 
+const listQuery = z.object({
+  q: z.string().trim().max(255).optional(),
+  page: z.coerce.number().int().min(1).optional(),
+  pageSize: z.coerce.number().int().min(1).max(200).optional(),
+})
+
+async function filePage(where: Prisma.FileWhereInput, query: z.infer<typeof listQuery>) {
+  const paginated = query.page !== undefined || query.pageSize !== undefined
+  const page = query.page ?? 1
+  const pageSize = query.pageSize ?? 100
+  const [files, total] = await Promise.all([
+    prisma.file.findMany({
+      where,
+      include: {
+        connectedAccount: { select: { id: true, email: true, provider: true } },
+        folder: { select: { id: true, name: true } },
+      },
+      orderBy: where.status === 'deleted'
+        ? [{ deletedAt: { sort: 'desc', nulls: 'last' } }, { id: 'desc' }]
+        : [{ createdAt: 'desc' }, { id: 'desc' }],
+      ...(paginated ? { skip: (page - 1) * pageSize, take: pageSize } : {}),
+    }),
+    paginated ? prisma.file.count({ where }) : 0,
+  ])
+  return {
+    files: files.map((file) => ({ ...file, sizeBytes: file.sizeBytes.toString() })),
+    ...(paginated ? { total, page, pageSize, totalPages: Math.ceil(total / pageSize) } : {}),
+  }
+}
+
 fileRouter.get('/', async (req: AuthRequest, res, next) => {
   try {
-    const query = z.object({
+    const query = listQuery.extend({
       folderId: z.string().optional(),
-      q: z.string().trim().max(255).optional(),
       kind: z.enum(['image', 'video', 'pdf', 'doc', 'archive']).optional(),
       accountId: z.string().optional(),
-      minSize: z.coerce.number().optional(),
-      maxSize: z.coerce.number().optional(),
+      minSize: z.coerce.number().int().nonnegative().optional(),
+      maxSize: z.coerce.number().int().nonnegative().optional(),
       startDate: z.string().datetime().optional(),
       endDate: z.string().datetime().optional(),
-      page: z.coerce.number().int().min(1).optional(),
-      pageSize: z.coerce.number().int().min(1).max(200).optional()
     }).parse(req.query)
 
     const typeFilters: Record<string, string[]> = {
@@ -59,7 +83,7 @@ fileRouter.get('/', async (req: AuthRequest, res, next) => {
       archive: ['application/zip', 'application/x-rar-compressed', 'application/x-tar', 'application/x-7z-compressed']
     }
 
-    const where: any = {
+    const where: Prisma.FileWhereInput = {
       userId: req.user!.id,
       status: 'active',
       ...(query.folderId ? { folderId: query.folderId } : {}),
@@ -80,27 +104,7 @@ fileRouter.get('/', async (req: AuthRequest, res, next) => {
       } : {})
     }
 
-    const paginated = query.page !== undefined || query.pageSize !== undefined
-    const page = query.page ?? 1
-    const pageSize = query.pageSize ?? 100
-
-    const [files, total] = await Promise.all([
-      prisma.file.findMany({
-        where,
-        include: {
-          connectedAccount: { select: { id: true, email: true, provider: true } },
-          folder: { select: { id: true, name: true } }
-        },
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-        ...(paginated ? { skip: (page - 1) * pageSize, take: pageSize } : {})
-      }),
-      paginated ? prisma.file.count({ where }) : Promise.resolve(0)
-    ])
-
-    return res.json({
-      files: files.map((file) => ({ ...file, sizeBytes: file.sizeBytes.toString() })),
-      ...(paginated ? { total, page, pageSize, totalPages: Math.ceil(total / pageSize) } : {})
-    })
+    return res.json(await filePage(where, query))
   } catch (error) {
     return next(error)
   }
@@ -127,15 +131,13 @@ fileRouter.patch('/batch', async (req: AuthRequest, res, next) => {
 fileRouter.delete('/batch', async (req: AuthRequest, res, next) => {
   try {
     const body = batchFileSchema.parse(req.body)
-    const files = await prisma.file.findMany({ where: { id: { in: body.fileIds }, userId: req.user!.id, status: 'active' } })
-    const result = await prisma.file.updateMany({
+    const files = await prisma.file.updateManyAndReturn({
       where: { id: { in: body.fileIds }, userId: req.user!.id, status: 'active' },
-      data: { status: 'deleted', deletedAt: new Date() }
+      data: { status: 'deleted', deletedAt: new Date() },
+      select: { id: true, name: true },
     })
-    for (const f of files) {
-      await createAuditLog(req.user!.id, 'TRASH_FILE', 'file', f.id, { name: f.name })
-    }
-    return res.json({ status: 'ok', deleted: result.count })
+    await logFileBatch(req.user!.id, 'TRASH_FILE', files)
+    return res.json({ status: 'ok', deleted: files.length })
   } catch (error) {
     return next(error)
   }
@@ -143,20 +145,12 @@ fileRouter.delete('/batch', async (req: AuthRequest, res, next) => {
 
 fileRouter.get('/trash', async (req: AuthRequest, res, next) => {
   try {
-    const query = z.object({ q: z.string().trim().max(255).optional() }).parse(req.query)
-    const files = await prisma.file.findMany({
-      where: {
-        userId: req.user!.id,
-        status: 'deleted',
-        ...(query.q ? { name: { contains: query.q, mode: 'insensitive' } } : {})
-      },
-      include: {
-        connectedAccount: { select: { id: true, email: true, provider: true } },
-        folder: { select: { id: true, name: true } }
-      },
-      orderBy: { deletedAt: { sort: 'desc', nulls: 'last' } }
-    })
-    return res.json({ files: files.map((file) => ({ ...file, sizeBytes: file.sizeBytes.toString() })) })
+    const query = listQuery.parse(req.query)
+    return res.json(await filePage({
+      userId: req.user!.id,
+      status: 'deleted',
+      ...(query.q ? { name: { contains: query.q, mode: 'insensitive' } } : {}),
+    }, query))
   } catch (error) {
     return next(error)
   }
@@ -165,15 +159,13 @@ fileRouter.get('/trash', async (req: AuthRequest, res, next) => {
 fileRouter.post('/batch/restore', async (req: AuthRequest, res, next) => {
   try {
     const body = batchFileSchema.parse(req.body)
-    const files = await prisma.file.findMany({ where: { id: { in: body.fileIds }, userId: req.user!.id, status: 'deleted' } })
-    const result = await prisma.file.updateMany({
+    const files = await prisma.file.updateManyAndReturn({
       where: { id: { in: body.fileIds }, userId: req.user!.id, status: 'deleted' },
-      data: { status: 'active', deletedAt: null }
+      data: { status: 'active', deletedAt: null },
+      select: { id: true, name: true },
     })
-    for (const f of files) {
-      await createAuditLog(req.user!.id, 'RESTORE_FILE', 'file', f.id, { name: f.name })
-    }
-    return res.json({ status: 'ok', restored: result.count })
+    await logFileBatch(req.user!.id, 'RESTORE_FILE', files)
+    return res.json({ status: 'ok', restored: files.length })
   } catch (error) {
     return next(error)
   }
@@ -186,7 +178,7 @@ fileRouter.delete('/batch/permanent', async (req: AuthRequest, res, next) => {
       where: { id: { in: body.fileIds }, userId: req.user!.id, status: 'deleted' },
       include: { connectedAccount: true }
     })
-    const deletedIds: string[] = []
+    const deleted: { id: string; name: string }[] = []
     const syncedAccountIds = new Set<string>()
     const failed: Array<{ fileId: string; message: string }> = []
 
@@ -199,18 +191,18 @@ fileRouter.delete('/batch/permanent', async (req: AuthRequest, res, next) => {
           const drive = google.drive({ version: 'v3', auth })
           await drive.files.delete({ fileId: file.providerFileId })
         }
-        deletedIds.push(file.id)
+        deleted.push({ id: file.id, name: file.name })
         syncedAccountIds.add(file.connectedAccountId)
-        await createAuditLog(req.user!.id, 'PERMANENT_DELETE_FILE', 'file', file.id, { name: file.name })
       } catch (error) {
         failed.push({ fileId: file.id, message: error instanceof Error ? error.message : 'Delete failed' })
       }
     }
 
-    if (deletedIds.length > 0) {
+    if (deleted.length > 0) {
       await prisma.file.deleteMany({
-        where: { id: { in: deletedIds }, userId: req.user!.id }
+        where: { id: { in: deleted.map((file) => file.id) }, userId: req.user!.id }
       })
+      await logFileBatch(req.user!.id, 'PERMANENT_DELETE_FILE', deleted)
     }
 
     for (const accountId of syncedAccountIds) {
@@ -222,10 +214,10 @@ fileRouter.delete('/batch/permanent', async (req: AuthRequest, res, next) => {
       }
     }
 
-    if (deletedIds.length === 0 && failed.length > 0) {
+    if (deleted.length === 0 && failed.length > 0) {
       return res.status(400).json({ code: 'FILES_DELETE_FAILED', message: 'No files were permanently deleted.', deleted: 0, failed })
     }
-    return res.json({ status: 'ok', deleted: deletedIds.length, failed })
+    return res.json({ status: 'ok', deleted: deleted.length, failed })
   } catch (error) {
     return next(error)
   }
@@ -327,7 +319,7 @@ fileRouter.post('/:id/share', async (req: AuthRequest, res, next) => {
   }
 })
 
-fileRouter.post('/:id/public-permission', requireAuth, async (req: AuthRequest, res, next) => {
+fileRouter.post('/:id/public-permission', async (req: AuthRequest, res, next) => {
   try {
     const fileId = String(req.params.id)
     const file = await prisma.file.findFirstOrThrow({ where: { id: fileId, userId: req.user!.id }, include: { connectedAccount: true } })
@@ -423,46 +415,7 @@ fileRouter.post('/batch-download', async (req: AuthRequest, res, next) => {
     })
     if (files.length === 0) return res.status(404).json({ code: 'FILES_NOT_FOUND', message: 'No files found.' })
 
-    res.setHeader('Content-Type', 'application/zip')
-    res.setHeader('Content-Disposition', 'attachment; filename="9drive-download.zip"')
-
-    const { ZipArchive } = await import('archiver')
-    const archive = new ZipArchive({ zlib: { level: 9 } })
-    archive.on('error', (err: any) => {
-      throw err
-    })
-    archive.pipe(res)
-
-    for (const file of files) {
-      try {
-        let stream: Readable
-        let fileName = file.name
-        if (file.provider === 's3') {
-          const config = await getS3ConfigForAccount(file.connectedAccountId)
-          const client = createS3Client(config)
-          const response = await client.send(new GetObjectCommand({ Bucket: config.bucket, Key: file.providerFileId }))
-          stream = response.Body as Readable
-        } else {
-          const auth = await getAuthedGoogleClient(file.connectedAccount)
-          const headers = normalizeHeaders(await auth.getRequestHeaders())
-          const exportTarget = googleDownloadExportMimeTypes[file.mimeType]
-          if (exportTarget) {
-            fileName = withExtension(file.name, exportTarget.extension)
-          }
-          const url = exportTarget
-            ? `https://www.googleapis.com/drive/v3/files/${file.providerFileId}/export?mimeType=${encodeURIComponent(exportTarget.mimeType)}`
-            : `https://www.googleapis.com/drive/v3/files/${file.providerFileId}?alt=media`
-          const response = await fetch(url, { headers })
-          if (!response.ok || !response.body) continue
-          stream = Readable.fromWeb(response.body as any)
-        }
-        archive.append(stream, { name: fileName })
-      } catch (err) {
-        console.error(`Failed to add file ${file.name} to zip:`, err)
-      }
-    }
-
-    await archive.finalize()
+    await streamZip(files, res)
   } catch (error) {
     return next(error)
   }

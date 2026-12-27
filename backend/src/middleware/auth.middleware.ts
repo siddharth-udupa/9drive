@@ -16,7 +16,10 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
     return res.status(401).json({ code: 'AUTH_INVALID_TOKEN', message: 'Invalid token.' })
   }
   try {
-    const session = await prisma.userSession.findUnique({ where: { id: payload.sid } })
+    const session = await prisma.userSession.findUnique({
+      where: { id: payload.sid },
+      select: { id: true, userId: true, revokedAt: true, expiresAt: true },
+    })
     if (!session || session.userId !== payload.sub || session.revokedAt || session.expiresAt <= new Date()) return res.status(401).json({ code: 'AUTH_SESSION_EXPIRED', message: 'Session expired.' })
     req.user = { id: session.userId, sessionId: session.id }
     return next()

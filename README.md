@@ -72,7 +72,7 @@ Every Google account comes with 15 GB of free storage. If you have a few account
 - Google Drive and S3-compatible storage in one dashboard. S3 works with AWS S3, Cloudflare R2, MinIO, Wasabi, Backblaze B2, or any custom endpoint.
 - Combined quota summary plus a per-account Quota Tracker.
 - Upload routing policies: *most available*, *round-robin*, or *priority order*.
-- Google Drive uploads land in a root folder called `9drive`. A manual **Sync Drive** button brings changes you made in Google Drive back into 9Drive.
+- Google Drive uploads land in a root folder called `9drive`. **Sync Drive** imports changes from Google Drive and retries creating missing Drive folders. Browsing a folder only reads the 9Drive catalog.
 
 **Files**
 - Upload by streaming, with a progress panel in the bottom-right corner.
@@ -404,7 +404,9 @@ Captcha only turns on when **both** `VITE_RECAPTCHA_SITE_KEY` and `RECAPTCHA_SEC
 3. In desktop Chrome and your phone browser, upload a file larger than 16 MiB from **All Files**. In the Network panel, confirm that file-body `PUT` requests go to Google and `/uploads/browser` only carries metadata. Check the first chunk's CORS response, verify the file appears once in the chosen folder, and compare its downloaded bytes with the original. Treat the Google session URL as a temporary write credential when collecting diagnostics.
 4. Test interruption and reload, mismatched file reselection, duplicate names, and cancellation. If the direct connection stalls, use **Retry through 9Drive** and verify that the upload continues from the provider-confirmed offset. Then enable the flag on the regular deployment. Clearing the flag routes subsequent dashboard attempts through 9Drive.
 
-The dashboard processes up to two files at once. Direct uploads start with chunks of up to 16 MiB, so most photos need one request for the file data. Slow or interrupted transfers reduce the chunk size for the rest of the selection, and fast transfers can increase it again. The dashboard retries temporary setup and verification failures up to three times.
+The dashboard processes up to two files at once. Direct uploads start with chunks of up to 16 MiB, so most photos need one request for the file data. Slow or interrupted transfers reduce the chunk size for the rest of the selection, and fast transfers can increase it again.
+
+The dashboard retries temporary database failures during setup, verification and cancellation up to three times. If several files still need attention and the originals are available, **Retry failed uploads** puts those files back in the same two-file queue. Completed files stay out of the queue. **Retry cancellation** only tries to confirm cancellation.
 
 The backend uses its existing Google connection to pin the storage account and destination, open the resumable session, and verify the finished object. If the browser cannot read Drive's response, 9Drive checks the confirmed offset before resuming. Google OAuth credentials stay on the backend. The dashboard shows **Finalizing** until the file is registered in PostgreSQL.
 
@@ -604,10 +606,10 @@ Vite bakes `VITE_API_URL` into the build. Rebuild the frontend, or with Docker r
 ```txt
 backend/    Express 5 + TypeScript API, Prisma (PostgreSQL), Google Drive and S3 integrations
 frontend/   React 19 + Vite + Tailwind CSS 4 app (installable PWA)
-docs/       README screenshots and trailer
+docs/       Architecture review, screenshots and trailer
 ```
 
-Build checks: `cd backend && npm run build` and `cd frontend && npm run build`.
+Run `npm run build` and `npm test` in both `backend/` and `frontend/`. See the [architecture and performance review](docs/architecture-review.md) for measurements, upload recovery behavior and remaining risks.
 
 ## Star history
 

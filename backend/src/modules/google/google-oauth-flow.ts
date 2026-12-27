@@ -1,6 +1,7 @@
 import type { ProviderConfig } from '@prisma/client'
 import type { Request, Response } from 'express'
-import { Auth, google } from 'googleapis'
+import { CodeChallengeMethod } from 'google-auth-library'
+import { google } from './google-client.js'
 import { z } from 'zod'
 import { env } from '../../config/env.js'
 import { prisma } from '../../config/prisma.js'
@@ -24,7 +25,7 @@ export async function startGoogleOAuth(config: ProviderConfig, challenge: string
     access_type: 'offline', prompt: 'consent', include_granted_scopes: true,
     scope: config.scopes as string[], state,
     code_challenge: Buffer.from(challenge, 'hex').toString('base64url'),
-    code_challenge_method: Auth.CodeChallengeMethod.S256,
+    code_challenge_method: CodeChallengeMethod.S256,
   })
   return { state, url }
 }

@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ApiError } from '@/lib/api'
 import { getStoredUser } from '@/lib/auth'
 import {
@@ -7,7 +7,7 @@ import {
 } from '@/lib/browser-upload'
 import { getPendingUploads, removePendingUpload, savePendingUploads, type PendingUpload } from '@/lib/browser-upload-storage'
 
-type FileStatus = 'queued' | 'uploading' | 'verifying' | 'finalizing' | 'needs-file' | 'error' | 'done' | 'canceling' | 'canceled'
+type FileStatus = 'queued' | 'uploading' | 'verifying' | 'finalizing' | 'needs-file' | 'error' | 'done' | 'canceling' | 'cancel-failed' | 'canceled'
 
 export type UploadProgressFile = {
   id: string
@@ -23,9 +23,11 @@ export type UploadProgressFile = {
 
 type UploadJob = { record: PendingUpload; file?: File; originalFile?: File; directChunks?: DirectChunkSizer }
 type RunOptions = { through9Drive?: boolean; recover?: boolean; checkOnly?: boolean }
-type UploadContextValue = {
+type UploadProgress = {
   files: UploadProgressFile[]
   open: boolean
+}
+type UploadActions = {
   setOpen: (open: boolean) => void
   uploadFiles: (files: File[], folderId: string | null, targetAccountId?: string | null) => Promise<void>
   retryUpload: (id: string, file?: File, through9Drive?: boolean) => Promise<void>
@@ -34,7 +36,8 @@ type UploadContextValue = {
   stopUploads: () => void
 }
 
-const UploadContext = createContext<UploadContextValue | null>(null)
+const UploadActionsContext = createContext<UploadActions | null>(null)
+const UploadProgressContext = createContext<UploadProgress | null>(null)
 
 function progressRow({ record, file }: UploadJob, status: FileStatus): UploadProgressFile {
   return { id: record.requestId, name: record.fileName, size: record.size, percent: 0, status, hasFile: Boolean(file) }
@@ -71,7 +74,15 @@ export function UploadProvider({ userId, children }: { userId: string; children:
   }
 
   function patch(id: string, fields: Partial<UploadProgressFile>) {
-    setFiles((rows) => rows.map((row) => row.id === id ? { ...row, ...fields } : row))
+    setFiles((rows) => {
+      const index = rows.findIndex((row) => row.id === id)
+      if (index < 0) return rows
+      const row = rows[index]
+      if (Object.entries(fields).every(([key, value]) => row[key as keyof UploadProgressFile] === value)) return rows
+      const next = rows.slice()
+      next[index] = { ...row, ...fields }
+      return next
+    })
   }
 
   function release(id: string, controller: AbortController) {
@@ -229,28 +240,42 @@ export function UploadProvider({ userId, children }: { userId: string; children:
       await applyResult(job, result, controller.signal)
     } catch (error) {
       if (controller.signal.aborted) return
-      if (!job.record.sessionId && error instanceof ApiError && ([400, 404, 413].includes(error.status)
+      if (!job.record.sessionId && error instanceof ApiError && error.code !== 'DATABASE_ERROR' && ([400, 404, 413].includes(error.status)
         || error.code === 'NO_ACCOUNT_WITH_ENOUGH_SPACE' || error.code === 'UPLOAD_RECONNECT_ACCOUNT' || error.code === 'GOOGLE_DRIVE_RECONNECT_REQUIRED')) {
         jobs.current.delete(id)
         await removePendingUpload(id)
         patch(id, { status: 'canceled', hasFile: false, percent: 0 })
       } else {
-        patch(id, { status: 'error', message: 'Cancellation could not be confirmed. Retry cancel when you are back online.' })
+        patch(id, { status: 'cancel-failed', message: 'Cancellation could not be confirmed. Retry when you are back online.' })
       }
     } finally {
       release(id, controller)
     }
   }
 
+  // Actions only use the current user's queue, refs and stable state setters.
+  // Progress updates should only notify the panel, not the entire dashboard.
+  const actions = useMemo(() => ({
+    setOpen, uploadFiles, retryUpload, recoverToRoot, cancelUpload, stopUploads,
+  }), [userId, enqueue])
+
   return (
-    <UploadContext.Provider value={{ files, open, setOpen, uploadFiles, retryUpload, recoverToRoot, cancelUpload, stopUploads }}>
-      {children}
-    </UploadContext.Provider>
+    <UploadActionsContext.Provider value={actions}>
+      <UploadProgressContext.Provider value={{ files, open }}>
+        {children}
+      </UploadProgressContext.Provider>
+    </UploadActionsContext.Provider>
   )
 }
 
-export function useUpload() {
-  const context = useContext(UploadContext)
-  if (!context) throw new Error('useUpload requires an UploadProvider')
+export function useUploadActions() {
+  const context = useContext(UploadActionsContext)
+  if (!context) throw new Error('useUploadActions requires an UploadProvider')
+  return context
+}
+
+export function useUploadProgress() {
+  const context = useContext(UploadProgressContext)
+  if (!context) throw new Error('useUploadProgress requires an UploadProvider')
   return context
 }

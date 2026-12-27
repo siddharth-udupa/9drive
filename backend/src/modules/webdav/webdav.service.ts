@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { Request } from 'express'
-import type { drive_v3 } from 'googleapis'
+import type { drive_v3 } from '../google/google-client.js'
 import { fetch } from 'undici'
 import { prisma } from '../../config/prisma.js'
 import { hashToken } from '../../utils/crypto.js'

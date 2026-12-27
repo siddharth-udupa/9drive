@@ -44,7 +44,27 @@ providerConfigRouter.get('/', async (req: AuthRequest, res, next) => {
 
 providerConfigRouter.delete('/:id', async (req: AuthRequest, res, next) => {
   try {
-    await prisma.providerConfig.deleteMany({ where: { id: String(req.params.id), userId: req.user!.id } })
+    const id = String(req.params.id)
+    const userId = req.user!.id
+    const inUse = await prisma.$transaction(async (db) => {
+      // The foreign key cascades to accounts and files. Block new references until deletion.
+      const [owned] = await db.$queryRaw<{ id: string }[]>`
+        SELECT id FROM provider_configs WHERE id = ${id} AND user_id = ${userId} FOR UPDATE
+      `
+      if (!owned) return false
+      const linked = await db.connectedAccount.findFirst({
+        where: { providerConfigId: id, provider: { not: 's3' } }, select: { id: true },
+      })
+      if (linked) return true
+
+      // Older releases attached S3 accounts to the latest Google config across all users.
+      await db.connectedAccount.updateMany({
+        where: { providerConfigId: id, provider: 's3' }, data: { providerConfigId: null },
+      })
+      await db.providerConfig.delete({ where: { id, userId } })
+      return false
+    })
+    if (inUse) return res.status(409).json({ code: 'PROVIDER_CONFIG_IN_USE', message: 'A storage account still uses this OAuth configuration.' })
     return res.json({ status: 'ok' })
   } catch (error) {
     return next(error)

@@ -1,14 +1,16 @@
-import { google, type drive_v3 } from 'googleapis'
+import { OAuth2Client } from 'google-auth-library'
+import { google, type drive_v3 } from './google-client.js'
 import type { ConnectedAccount, ProviderConfig } from '@prisma/client'
 import { prisma } from '../../config/prisma.js'
 import { decryptText, encryptText } from '../../utils/crypto.js'
+import { coalesceQuotaRefresh } from '../storage/quota-refresh.js'
 import { GoogleReconnectError, googleReconnectCode, needsGoogleReconnect } from './google-reconnect.js'
 
 const googleDriveFolderMimeType = 'application/vnd.google-apps.folder'
 const appFolderName = '9drive'
 
 // Google also refreshes credentials automatically during Drive API calls.
-class DriveOAuthClient extends google.auth.OAuth2 {
+class DriveOAuthClient extends OAuth2Client {
   constructor(config: ProviderConfig, private readonly account?: ConnectedAccount) {
     super(decryptText(config.clientIdEncrypted), decryptText(config.clientSecretEncrypted), config.redirectUri)
   }
@@ -66,11 +68,11 @@ export async function getAuthedGoogleClient(account: ConnectedAccount) {
   return client
 }
 
-export async function syncGoogleQuota(accountId: string) {
+export const syncGoogleQuota = coalesceQuotaRefresh(async (accountId) => {
   const account = await prisma.connectedAccount.findUniqueOrThrow({ where: { id: accountId } })
   const auth = await getAuthedGoogleClient(account)
   const drive = google.drive({ version: 'v3', auth })
-  const about = await drive.about.get({ fields: 'storageQuota,user' })
+  const about = await drive.about.get({ fields: 'storageQuota(limit,usage,usageInDriveTrash)' }, { timeout: 15_000 })
   const quota = about.data.storageQuota
   const total = quota?.limit ? BigInt(quota.limit) : null
   const used = quota?.usage ? BigInt(quota.usage) : 0n
@@ -92,7 +94,7 @@ export async function syncGoogleQuota(accountId: string) {
       lastSyncedAt: new Date(),
     },
   })
-}
+})
 
 function escapeDriveQueryValue(value: string) {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")

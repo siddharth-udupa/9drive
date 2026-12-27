@@ -1,4 +1,4 @@
-import { type FormEvent, type ReactNode, useEffect, useState } from 'react'
+import { Suspense, type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Outlet, useOutletContext, NavLink, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   Bell,
@@ -25,7 +25,8 @@ import { Button } from '@/components/ui/button'
 import { BrandLogo } from '@/components/drive/BrandLogo'
 import { Input } from '@/components/ui/input'
 import { apiFetch, formatBytes } from '@/lib/api'
-import { UploadProvider, useUpload } from '@/context/UploadContext'
+import { UploadProvider, useUploadActions } from '@/context/UploadContext'
+import { summarizeStorage } from '@/lib/dashboard'
 import { UploadProgressPanel } from '@/components/drive/UploadProgressPanel'
 import { clearAuthSession, getStoredUser, type AuthUser } from '@/lib/auth'
 import { getGravatarUrl } from '@/lib/gravatar'
@@ -42,11 +43,7 @@ const menu = [
   { label: 'API Keys', icon: Braces, href: '/api' },
 ]
 
-type StorageSummary = {
-  totalBytes: string
-  usedBytes: string
-  availableBytes: string
-}
+type StorageSummary = ReturnType<typeof summarizeStorage>
 
 type StorageBreakdown = {
   photo: string
@@ -104,7 +101,7 @@ function SystemInfoDropdown({ accounts }: { accounts: ConnectedAccount[] }) {
   )
 }
 
-function Sidebar({ onNavigate, user, storage, breakdown, onLogout }: { onNavigate?: () => void; user: AuthUser | null; storage: StorageSummary | null; breakdown: StorageBreakdown; onLogout: () => void }) {
+function Sidebar({ onNavigate, user, storage, breakdown, onLogout }: { onNavigate?: () => void; user: AuthUser | null; storage: StorageSummary; breakdown: StorageBreakdown; onLogout: () => void }) {
   const used = Number(storage?.usedBytes ?? 0)
   const total = Number(storage?.totalBytes ?? 0)
   const progress = total > 0 ? Math.min(100, (used / total) * 100) : 0
@@ -203,6 +200,8 @@ export type ConnectedAccount = {
 
 export type DriveLayoutContext = {
   accounts: ConnectedAccount[]
+  storage: StorageSummary
+  refreshStorage: () => Promise<void>
   setHeaderActions: (actions: ReactNode) => void
 }
 
@@ -222,11 +221,11 @@ function DriveLayoutContent() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [searchValue, setSearchValue] = useState(searchParams.get('q') ?? '')
   const user = getStoredUser()
-  const [storage, setStorage] = useState<StorageSummary | null>(null)
+  const storageRequest = useRef<AbortController | null>(null)
   const [breakdown, setBreakdown] = useState<StorageBreakdown>({ photo: '0', video: '0', document: '0' })
   const [infoOpen, setInfoOpen] = useState(false)
   const [headerActions, setHeaderActions] = useState<ReactNode>(null)
-  const { stopUploads } = useUpload()
+  const { stopUploads } = useUploadActions()
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('9drive:theme')
     if (saved === 'light' || saved === 'dark') return saved
@@ -234,9 +233,8 @@ function DriveLayoutContent() {
   })
 
   // Advanced search states
-  const [accounts, setAccounts] = useState<ConnectedAccount[]>([])
+  const [loadedAccounts, setAccounts] = useState<ConnectedAccount[] | null>(null)
   const [accountsError, setAccountsError] = useState('')
-  const reconnectEmails = accounts.filter((account) => account.needsReconnect).map((account) => account.email)
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [filterKind, setFilterKind] = useState(searchParams.get('kind') ?? '')
   const [filterAccountId, setFilterAccountId] = useState(searchParams.get('accountId') ?? '')
@@ -273,14 +271,13 @@ function DriveLayoutContent() {
     setTheme((t) => (t === 'light' ? 'dark' : 'light'))
   }
 
-  async function loadSidebarStats() {
-    await Promise.all([
-      apiFetch<StorageSummary>('/storage/summary').then(setStorage),
-      apiFetch<StorageBreakdown>('/storage/breakdown').then(setBreakdown),
-    ])
-  }
-
-  async function loadConnectedAccounts(signal: AbortSignal) {
+  const refreshStorage = useCallback(async () => {
+    storageRequest.current?.abort()
+    storageRequest.current = new AbortController()
+    const { signal } = storageRequest.current
+    void apiFetch<StorageBreakdown>('/storage/breakdown', { signal }).then((data) => {
+      if (!signal.aborted) setBreakdown(data)
+    }).catch(() => undefined)
     try {
       const data = await apiFetch<{ accounts: ConnectedAccount[] }>('/connected-accounts', { signal })
       if (signal.aborted) return
@@ -290,7 +287,16 @@ function DriveLayoutContent() {
       if (signal.aborted) return
       setAccountsError(e instanceof Error ? e.message : 'Failed to load storage accounts.')
     }
-  }
+  }, [])
+
+  const outletContext = useMemo<DriveLayoutContext>(() => ({
+    accounts: loadedAccounts ?? [],
+    storage: summarizeStorage(loadedAccounts),
+    refreshStorage,
+    setHeaderActions,
+  }), [loadedAccounts, refreshStorage])
+  const { accounts, storage } = outletContext
+  const reconnectEmails = accounts.filter((account) => account.needsReconnect).map((account) => account.email)
 
   useEffect(() => {
     setSearchValue(searchParams.get('q') ?? '')
@@ -378,20 +384,13 @@ function DriveLayoutContent() {
   }
 
   useEffect(() => {
-    let request: AbortController | undefined
-    function refreshStorage() {
-      request?.abort()
-      request = new AbortController()
-      loadSidebarStats().catch(() => undefined)
-      void loadConnectedAccounts(request.signal)
-    }
-    refreshStorage()
+    void refreshStorage()
     window.addEventListener('9drive:storage-changed', refreshStorage)
     return () => {
-      request?.abort()
+      storageRequest.current?.abort()
       window.removeEventListener('9drive:storage-changed', refreshStorage)
     }
-  }, [])
+  }, [refreshStorage])
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -535,7 +534,9 @@ function DriveLayoutContent() {
                 : <NavLink className="mt-1 inline-block font-semibold underline" to="/settings">Reconnect in Settings</NavLink>}
             </div>
           )}
-          <Outlet context={{ setHeaderActions, accounts } satisfies DriveLayoutContext} />
+          <Suspense fallback={<p className="py-6 text-sm" role="status">Loading…</p>}>
+            <Outlet context={outletContext} />
+          </Suspense>
         </section>
       </div>
 

@@ -1,7 +1,7 @@
 import { DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3'
 import { Readable } from 'node:stream'
 import type { Request } from 'express'
-import type { drive_v3 } from 'googleapis'
+import type { drive_v3 } from '../google/google-client.js'
 import { env } from '../../config/env.js'
 import { prisma } from '../../config/prisma.js'
 import { encryptText } from '../../utils/crypto.js'
@@ -48,8 +48,9 @@ function providerPending() {
 }
 
 async function finishUpload(session: BrowserSession, name: string, mimeType: string, checksum: string | null) {
-  const { session: saved, created } = await recordUploadedFile(session, { name, mimeType, checksum })
-  if (created && saved.targetConnectedAccountId) {
+  const { session: saved } = await recordUploadedFile(session, { name, mimeType, checksum })
+  // The first commit may have succeeded even when only the retry returned.
+  if (saved.status === 'completed' && saved.targetConnectedAccountId) {
     const syncQuota = saved.targetConnectedAccount?.provider === 's3' ? syncS3Quota : syncGoogleQuota
     void syncQuota(saved.targetConnectedAccountId).catch(() => {
       console.warn('[upload] post-commit quota refresh failed', { accountId: saved.targetConnectedAccountId })

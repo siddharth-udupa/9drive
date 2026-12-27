@@ -1,5 +1,5 @@
 import type { ConnectedAccount, UploadSession } from '@prisma/client'
-import { google, type drive_v3 } from 'googleapis'
+import { google, type drive_v3 } from '../google/google-client.js'
 import { decryptText } from '../../utils/crypto.js'
 import { getAuthedGoogleClient } from '../google/google.service.js'
 import { GoogleReconnectError } from '../google/google-reconnect.js'

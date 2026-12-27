@@ -8,7 +8,6 @@ import { apiFetch, formatBytes } from '@/lib/api'
 import { openGoogleOAuth } from '@/lib/google-oauth'
 import { cn } from '@/lib/utils'
 
-type StorageSummary = { totalBytes: string; usedBytes: string; availableBytes: string }
 type RoutingMode = 'most_available' | 'round_robin' | 'priority'
 const routingLabels = { most_available: 'Most available', round_robin: 'Round robin', priority: 'Priority order' }
 type RoutingPolicy = { mode: RoutingMode; priorityAccountIds: string[]; roundRobinCursor: number }
@@ -46,8 +45,7 @@ function statusColor(percent: number) {
 }
 
 export function QuotaTrackerPage() {
-  const [summary, setSummary] = useState<StorageSummary | null>(null)
-  const { accounts } = useDriveLayoutActions()
+  const { accounts, storage: summary, refreshStorage } = useDriveLayoutActions()
   const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicy | null>(null)
   const [savingPolicy, setSavingPolicy] = useState(false)
   const [message, setMessage] = useState('')
@@ -55,20 +53,15 @@ export function QuotaTrackerPage() {
   const [refreshing, setRefreshing] = useState(false)
   const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null)
 
-  async function load() {
-    const [summaryData, policyData] = await Promise.all([
-      apiFetch<StorageSummary>('/storage/summary'),
-      apiFetch<{ policy: RoutingPolicy }>('/storage/routing-policy'),
-    ])
-    setSummary(summaryData)
+  async function loadPolicy() {
+    const policyData = await apiFetch<{ policy: RoutingPolicy }>('/storage/routing-policy')
     setRoutingPolicy(policyData.policy)
   }
 
   async function refresh() {
     setRefreshing(true)
     try {
-      window.dispatchEvent(new Event('9drive:storage-changed'))
-      await load()
+      await Promise.all([refreshStorage(), loadPolicy()])
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Failed to refresh storage quota.')
     } finally {
@@ -77,7 +70,7 @@ export function QuotaTrackerPage() {
   }
 
   useEffect(() => {
-    load().catch((error) => setMessage(error instanceof Error ? error.message : 'Failed to load quota tracker'))
+    loadPolicy().catch((error) => setMessage(error instanceof Error ? error.message : 'Failed to load quota tracker'))
   }, [])
 
   useEffect(() => {
@@ -89,13 +82,12 @@ export function QuotaTrackerPage() {
   useEffect(() => {
     function onMessage(event: MessageEvent) {
       if (event.origin !== window.location.origin || event.data?.type !== 'GOOGLE_CONNECTED') return
-      window.dispatchEvent(new Event('9drive:storage-changed'))
+      void refreshStorage()
       setMessage(event.data.status === 'success' ? 'Google Drive connected.' : 'Google Drive connection failed.')
-      load().catch(() => undefined)
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [])
+  }, [refreshStorage])
 
   async function connectDrive() {
     const popup = window.open('', 'google-drive-connect', 'width=540,height=720')
@@ -115,8 +107,7 @@ export function QuotaTrackerPage() {
     setMessage('')
     try {
       await apiFetch(`/connected-accounts/${accountId}/sync-quota`, { method: 'POST' })
-      window.dispatchEvent(new Event('9drive:storage-changed'))
-      await load()
+      await refreshStorage()
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Failed to sync storage quota.')
     } finally {
@@ -189,12 +180,12 @@ export function QuotaTrackerPage() {
             </div>
             <div className="flex gap-2"><Button variant="outline" size="sm" onClick={() => moveAccount(account.id, -1)} disabled={!routingPolicy || savingPolicy || routingPolicy.mode === 'most_available' || index === 0}>Up</Button><Button variant="outline" size="sm" onClick={() => moveAccount(account.id, 1)} disabled={!routingPolicy || savingPolicy || routingPolicy.mode === 'most_available' || index === accounts.length - 1}>Down</Button></div>
           </div>)}
-          {accounts.length === 0 ? <p className="text-sm text-slate-500">Connect storage accounts to configure routing.</p> : null}
+          {summary && accounts.length === 0 ? <p className="text-sm text-slate-500">Connect storage accounts to configure routing.</p> : null}
         </div>
       </Card>
 
       <div className="mt-6 grid gap-5 md:grid-cols-2">
-        {accounts.length === 0 ? (
+        {summary && accounts.length === 0 ? (
           <Card className="col-span-full p-8 text-center">
             <Cloud className="mx-auto h-10 w-10 text-blue-600" />
             <h2 className="mt-4 text-xl font-extrabold">No connected drives</h2>

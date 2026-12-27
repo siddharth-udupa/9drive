@@ -107,7 +107,7 @@ test('automatic folder uploads use free space even when the folder was created o
       groupBy: async () => [{ targetConnectedAccountId: '1', _sum: { sizeBytes: reserved } }],
       create: async ({ data }: { data: UploadSession }) => data,
     },
-    uploadRoutingPolicy: { upsert: async () => ({ mode: 'most_available', priorityAccountIds: ['2', '1'] }) },
+    uploadRoutingPolicy: { findUnique: async () => null },
   }
   const original = { $transaction: prisma.$transaction, uploadSession: prisma.uploadSession, connectedAccount: prisma.connectedAccount }
   t.after(() => { Object.assign(prisma, original) })

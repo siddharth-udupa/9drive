@@ -15,6 +15,7 @@
     "migrate:mysql-to-postgres": "tsx src/scripts/migrate-mysql-to-postgres.ts",
     "seed:google-config": "tsx src/scripts/seed-google-config.ts",
     "seed:google-config:docker": "tsx src/scripts/seed-google-config-if-present.ts",
+    "test": "node --import tsx --test test/*.test.ts",
     "test:s3": "tsx src/scripts/test-s3-connection.ts",
     "test:browser-upload": "node --import tsx test/browser-upload.test.ts",
     "test:api-upload": "tsx src/scripts/test-api-upload.ts"
@@ -33,6 +34,7 @@
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
+    "google-auth-library": "^10.6.2",
     "googleapis": "^173.0.0",
     "jsonwebtoken": "^9.0.3",
     "prisma": "^6.19.3",

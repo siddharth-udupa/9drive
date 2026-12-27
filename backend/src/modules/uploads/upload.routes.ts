@@ -1,4 +1,5 @@
 import Busboy from 'busboy'
+import type { ConnectedAccount, UploadSession } from '@prisma/client'
 import type { NextFunction, Response } from 'express'
 import { Router } from 'express'
 import { Readable } from 'node:stream'
@@ -11,9 +12,10 @@ import { ensureGoogleAppFolder, getAuthedGoogleClient, syncGoogleQuota } from '.
 import { GoogleReconnectError } from '../google/google-reconnect.js'
 import { buildS3ObjectKey, getS3ConfigForAccount, syncS3Quota, uploadS3Object } from '../s3/s3.service.js'
 import { createAuditLog } from '../../utils/audit.js'
-import { lockUploadRouting, providerFolderForAccount, selectAccount } from './upload-routing.service.js'
+import { providerFolderForAccount, selectAccount } from './upload-routing.service.js'
+import { recordLegacyUpload } from './legacy-upload.store.js'
 import { browserUploadRouter } from './browser-upload.routes.js'
-import { googleUploadUri, UploadError } from './browser-upload.protocol.js'
+import { googleOffset, googleUploadUri, UploadError } from './browser-upload.protocol.js'
 
 export const uploadRouter = Router()
 uploadRouter.use('/browser', browserUploadRouter)
@@ -77,7 +79,18 @@ function syncQuotaInBackground(accountId: string, sessionId: string) {
   logUpload('quota sync started', { accountId, sessionId })
   syncGoogleQuota(accountId)
     .then(() => logUpload('quota sync completed', { accountId, sessionId }))
-    .catch((error) => logUpload('quota sync failed', { accountId, sessionId, message: error instanceof Error ? error.message : 'Unknown error' }))
+    .catch(() => logUpload('quota sync failed', { accountId, sessionId }))
+}
+
+async function completeResumable(session: UploadSession, account: ConnectedAccount, response: globalThis.Response) {
+  const metadata = await response.json() as { id?: string; name?: string; mimeType?: string }
+  if (!metadata?.id) throw new Error('Google Drive did not return the uploaded file ID.')
+  const { file, completedNow } = await recordLegacyUpload(session, account, { ...metadata, id: metadata.id })
+  if (completedNow) {
+    await createAuditLog(session.userId, 'UPLOAD_FILE', 'file', file.id, { name: file.name, size: file.sizeBytes.toString() })
+  }
+  syncQuotaInBackground(account.id, session.id)
+  return file
 }
 
 export async function handleUpload(req: AuthRequest, res: Response, next: NextFunction) {
@@ -126,6 +139,7 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
       try {
         if (seenFields.has(fieldName)) throw new UploadError(400, 'UPLOAD_INVALID_METADATA', 'Each file field must have a unique name.')
         seenFields.add(fieldName)
+        if (fileName.length > 255) throw new UploadError(400, 'UPLOAD_INVALID_METADATA', 'The file name exceeds 255 characters.')
         const sizeBytes = meta?.sizeBytes
         if (!sizeBytes || sizeBytes < 1n) throw new UploadError(400, 'UPLOAD_SIZE_REQUIRED', 'Send sizeBytes before the file field.')
         if (sizeBytes > BigInt(env.MAX_UPLOAD_BYTES)) throw new UploadError(413, 'UPLOAD_TOO_LARGE', 'File exceeds max upload size.')
@@ -166,13 +180,7 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
           uploadedMimeType = file.mimeType ?? mimeType
         }
 
-        const file = await prisma.$transaction(async (db) => {
-          await lockUploadRouting(db, userId)
-          const destination = folderId ? await db.folder.findFirst({ where: { id: folderId, userId, deletedAt: null }, select: { id: true } }) : null
-          const file = await db.file.create({ data: { userId, connectedAccountId: account.id, folderId: destination?.id ?? null, provider: account.provider, providerFileId, name: uploadedName, mimeType: uploadedMimeType, sizeBytes } })
-          await db.uploadSession.update({ where: { id: session.id }, data: { status: 'completed', completedAt: new Date() } })
-          return file
-        })
+        const { file } = await recordLegacyUpload(session, account, { id: providerFileId, name: uploadedName, mimeType: uploadedMimeType })
         completed.push({ ...file, sizeBytes: file.sizeBytes.toString() })
         if (account.provider === 's3') syncS3Quota(account.id).catch(() => undefined)
         else syncQuotaInBackground(account.id, session.id)
@@ -181,7 +189,7 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
         const known = cause instanceof UploadError || cause instanceof GoogleReconnectError
         const code = known ? cause.code : 'UPLOAD_FAILED'
         const message = known ? cause.message : 'Storage could not complete this upload.'
-        if (sessionId) await prisma.uploadSession.update({ where: { id: sessionId }, data: { status: 'failed', errorMessage: message } }).catch(() => undefined)
+        if (sessionId) await prisma.uploadSession.updateMany({ where: { id: sessionId, status: 'uploading' }, data: { status: 'failed', errorMessage: message } }).catch(() => undefined)
         failed.push({ fileName, code, message })
       } finally {
         body?.destroy()
@@ -245,7 +253,7 @@ uploadRouter.post('/', requireAuth, handleUpload)
 uploadRouter.post('/resumable/init', requireAuth, async (req: AuthRequest, res, next) => {
   try {
     const body = z.object({
-      fileName: z.string().min(1),
+      fileName: z.string().min(1).max(255),
       mimeType: mimeTypeSchema,
       sizeBytes: uploadSizeSchema,
       folderId: z.string().nullable().optional(),
@@ -331,21 +339,21 @@ uploadRouter.get('/resumable/status/:id', requireAuth, async (req: AuthRequest, 
     })
 
     if (queryRes.status === 308) {
-      const range = queryRes.headers.get('range')
-      if (range) {
-        // e.g. bytes=0-1048575
-        const parts = range.split('-')
-        const lastByte = BigInt(parts[1])
-        return res.json({ status: 'uploading', offset: (lastByte + 1n).toString() })
-      }
-    } else if (queryRes.ok) {
+      await queryRes.body?.cancel()
+      return res.json({ status: 'uploading', offset: googleOffset(queryRes.headers.get('range'), session.sizeBytes).toString() })
+    }
+    if (queryRes.ok) {
+      await completeResumable(session, account, queryRes)
       return res.json({ status: 'completed', offset: session.sizeBytes.toString() })
     }
 
-    return res.json({ status: 'uploading', offset: '0' })
+    await queryRes.body?.cancel()
+    if (queryRes.status === 404 || queryRes.status === 410) return res.json({ status: 'failed', offset: '0' })
+    return res.status(503).json({ code: 'UPLOAD_PROVIDER_UNAVAILABLE', message: 'Google Drive could not confirm the upload. Retry the status check.' })
   } catch (error) {
-    if (error instanceof GoogleReconnectError) return next(error)
-    return res.json({ status: 'failed', offset: '0' })
+    if (error instanceof UploadError) return res.status(error.status).json({ code: error.code, message: error.message })
+    // A database timeout does not tell us that the provider has zero bytes.
+    return next(error)
   }
 })
 
@@ -373,6 +381,11 @@ uploadRouter.put('/resumable/chunk/:id', requireAuth, async (req: AuthRequest, r
       return res.status(400).json({ code: 'INVALID_CONTENT_RANGE', message: 'The chunk range and length must match the upload session.' })
     }
 
+    if (session.status === 'completed' && session.completedFileId && !session.clientRequestId) {
+      req.resume()
+      const file = await prisma.file.findFirstOrThrow({ where: { id: session.completedFileId, userId: session.userId } })
+      return res.status(201).json({ status: 'completed', file: { ...file, sizeBytes: file.sizeBytes.toString() } })
+    }
     if (!session.googleSessionUri || !session.targetConnectedAccountId) {
       return res.status(400).json({ code: 'UNSUPPORTED_PROVIDER', message: 'Only Google Drive resumable uploads supported.' })
     }
@@ -398,52 +411,24 @@ uploadRouter.put('/resumable/chunk/:id', requireAuth, async (req: AuthRequest, r
     } as any)
 
     if (putRes.status === 308) {
-      return res.json({ status: 'uploading', offset: (endByte + 1n).toString() })
+      await putRes.body?.cancel()
+      return res.json({ status: 'uploading', offset: googleOffset(putRes.headers.get('range'), session.sizeBytes).toString() })
     }
 
     if (putRes.ok) {
-      // Completed! Parse metadata
-      const fileMeta = await putRes.json() as { id: string; name: string; mimeType: string }
-
-      let existingFile = await prisma.file.findFirst({
-        where: { providerFileId: fileMeta.id, userId: req.user!.id }
-      })
-
-      if (!existingFile) {
-        existingFile = await prisma.file.create({
-          data: {
-            userId: req.user!.id,
-            connectedAccountId: account.id,
-            folderId: session.folderId,
-            provider: 'google_drive',
-            providerFileId: fileMeta.id,
-            name: fileMeta.name || session.fileName,
-            mimeType: fileMeta.mimeType || session.mimeType,
-            sizeBytes: totalBytes
-          }
-        })
-      }
-
-      await prisma.uploadSession.update({
-        where: { id: session.id },
-        data: { status: 'completed', completedAt: new Date() }
-      })
-
-      await createAuditLog(req.user!.id, 'UPLOAD_FILE', 'file', existingFile.id, { name: existingFile.name, size: existingFile.sizeBytes.toString() })
-
-      syncQuotaInBackground(account.id, session.id)
-
-      return res.status(201).json({ status: 'completed', file: { ...existingFile, sizeBytes: existingFile.sizeBytes.toString() } })
+      const file = await completeResumable(session, account, putRes)
+      return res.status(201).json({ status: 'completed', file: { ...file, sizeBytes: file.sizeBytes.toString() } })
     }
 
     const errorMsg = await putRes.text()
-    await prisma.uploadSession.update({
-      where: { id: session.id },
+    await prisma.uploadSession.updateMany({
+      where: { id: session.id, status: 'uploading' },
       data: { status: 'failed', errorMessage: errorMsg }
     })
 
     return res.status(putRes.status).json({ code: 'UPLOAD_FAILED', message: errorMsg })
   } catch (error) {
+    if (error instanceof UploadError) return res.status(error.status).json({ code: error.code, message: error.message })
     return next(error)
   }
 })

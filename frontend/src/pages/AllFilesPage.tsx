@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type DragEvent, type FormEvent, type MouseEvent } from 'react'
+import { useEffect, useMemo, useReducer, useRef, useState, type DragEvent, type FormEvent, type MouseEvent } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Archive, CheckCircle, ClipboardPaste, Download, FolderInput, FolderPlus, LayoutGrid, List, RefreshCw, Star, Trash2, Upload, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -19,7 +19,8 @@ import { API_URL, apiFetch, apiResponse, formatBytes, formatDate } from '@/lib/a
 import { createPlyr, ensurePlyr } from '@/lib/plyr'
 import { getPreviewKind, officeViewerUrl } from '@/lib/preview'
 import type { FileItem, FolderItem } from '@/data/drive-data'
-import { useUpload } from '@/context/UploadContext'
+import { useUploadActions } from '@/context/UploadContext'
+import { folderView, indexFolders } from '@/lib/dashboard'
 import { useDriveLayoutActions } from '@/layouts/DriveLayout'
 
 type BackendFile = { id: string; name: string; mimeType: string; sizeBytes: string; createdAt: string; folderId?: string | null; connectedAccount?: { email: string; provider: string }; folder?: { id: string; name: string } | null }
@@ -78,7 +79,7 @@ function FolderAppearanceFields({ color, iconUrl, onColorChange, onIconChange }:
 export function AllFilesPage() {
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
-  const activeFolderId = searchParams.get('folderId')
+  const activeFolderId = searchParams.get('folderId') || null
   const searchQuery = searchParams.get('q')?.trim() ?? ''
   const filtersKey = searchParams.toString()
   const [uploadOpen, setUploadOpen] = useState(false)
@@ -101,7 +102,8 @@ export function AllFilesPage() {
   const [totalPages, setTotalPages] = useState(1)
   const [page, setPage] = useState(1)
   const [filesLoading, setFilesLoading] = useState(false)
-  const [folders, setFolders] = useState<FolderItem[]>([])
+  const [filesRevision, refreshFiles] = useReducer((value: number) => value + 1, 0)
+  const [foldersRevision, refreshFolders] = useReducer((value: number) => value + 1, 0)
   const [allFolders, setAllFolders] = useState<FolderItem[]>([])
   const [selectedFiles, setSelectedFiles] = useState<File[]>([])
   const [selectedFolderId, setSelectedFolderId] = useState('')
@@ -129,7 +131,7 @@ export function AllFilesPage() {
   const [loading, setLoading] = useState(false)
   const [syncingDrive, setSyncingDrive] = useState(false)
   const [fileViewMode, setFileViewMode] = useState<FileViewMode>(getStoredFileViewMode)
-  const { uploadFiles } = useUpload()
+  const { uploadFiles } = useUploadActions()
   const [inviteOpen, setInviteOpen] = useState(false)
   const [inviteEmail, setInviteEmail] = useState('')
   const [inviteRole, setInviteRole] = useState('viewer')
@@ -138,9 +140,7 @@ export function AllFilesPage() {
   const [inviteMessage, setInviteMessage] = useState('')
   const [inviting, setInviting] = useState(false)
   const previewVideoRef = useRef<HTMLVideoElement | null>(null)
-  const filesRequestRef = useRef(0)
   const previousFiltersKey = useRef(filtersKey)
-  const hasLoadedRef = useRef(false)
   const [folderSizeScale, setFolderSizeScale] = useState<FolderSizeScale>(() => {
     const v = localStorage.getItem('9drive:folder-size')
     return (v === 'xs' || v === 'sm' || v === 'md' || v === 'lg') ? v : 'md'
@@ -151,80 +151,6 @@ export function AllFilesPage() {
   function changeFolderSize(scale: FolderSizeScale) {
     setFolderSizeScale(scale)
     localStorage.setItem('9drive:folder-size', scale)
-  }
-
-  async function loadFiles(targetPage = page) {
-    const requestId = ++filesRequestRef.current
-    setFilesLoading(true)
-    try {
-      const params = new URLSearchParams()
-      if (activeFolderId) params.set('folderId', activeFolderId)
-      if (searchQuery) params.set('q', searchQuery)
-
-      // Add advanced search filters
-      const kind = searchParams.get('kind')
-      const accountId = searchParams.get('accountId')
-      const minSize = searchParams.get('minSize')
-      const maxSize = searchParams.get('maxSize')
-      const startDate = searchParams.get('startDate')
-      const endDate = searchParams.get('endDate')
-
-      if (kind) params.set('kind', kind)
-      if (accountId) params.set('accountId', accountId)
-      if (minSize) params.set('minSize', minSize)
-      if (maxSize) params.set('maxSize', maxSize)
-      if (startDate) params.set('startDate', startDate)
-      if (endDate) params.set('endDate', endDate)
-
-      params.set('page', String(targetPage))
-      params.set('pageSize', String(FILE_PAGE_SIZE))
-
-      const data = await apiFetch<{ files: BackendFile[]; total?: number; totalPages?: number }>(`/files?${params.toString()}`)
-      if (requestId !== filesRequestRef.current) return
-
-      const mappedFiles = data.files.map(mapFile)
-
-      // Older backends ignore page/pageSize and return every file. Keep the DOM
-      // small by paginating that response client-side until the API is updated.
-      if (data.totalPages === undefined) {
-        const fallbackTotalPages = Math.max(1, Math.ceil(mappedFiles.length / FILE_PAGE_SIZE))
-        if (targetPage > fallbackTotalPages) {
-          setPage(fallbackTotalPages)
-          return
-        }
-        const start = (targetPage - 1) * FILE_PAGE_SIZE
-        setFiles(mappedFiles.slice(start, start + FILE_PAGE_SIZE))
-        setTotalFiles(mappedFiles.length)
-        setTotalPages(fallbackTotalPages)
-        return
-      }
-
-      const nextTotalPages = Math.max(1, data.totalPages)
-      if (targetPage > nextTotalPages) {
-        setPage(nextTotalPages)
-        return
-      }
-
-      setFiles(mappedFiles)
-      setTotalFiles(data.total ?? data.files.length)
-      setTotalPages(nextTotalPages)
-    } finally {
-      if (requestId === filesRequestRef.current) setFilesLoading(false)
-    }
-  }
-
-  async function loadFolders() {
-    const visiblePath = activeFolderId ? `/folders?parentId=${activeFolderId}` : '/folders'
-    const [visibleData, allData] = await Promise.all([
-      apiFetch<{ folders: BackendFolder[] }>(visiblePath),
-      apiFetch<{ folders: BackendFolder[] }>('/folders?all=1'),
-    ])
-    setFolders(visibleData.folders.map(mapFolder))
-    setAllFolders(allData.folders.map(mapFolder))
-  }
-
-  async function loadAll(targetPage = page) {
-    await Promise.all([loadFiles(targetPage), loadFolders()])
   }
 
   async function handleDropItem(fileId: string, targetFolderId: string) {
@@ -238,7 +164,7 @@ export function AllFilesPage() {
         body: JSON.stringify({ fileIds, folderId: targetFolderId })
       })
       setMessage(`Successfully moved ${fileIds.length} item(s).`)
-      loadAll().catch(() => undefined)
+      refreshFiles()
       setSelectedFileIds(new Set())
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Failed to move items')
@@ -247,25 +173,72 @@ export function AllFilesPage() {
     }
   }
 
+  // Folder data is independent of pagination and search. The all-folders
+  // response is ordered the same way as each parent's child listing.
   useEffect(() => {
-    const filtersChanged = previousFiltersKey.current !== filtersKey
-    previousFiltersKey.current = filtersKey
+    const controller = new AbortController()
+    const { signal } = controller
+    apiFetch<{ folders: BackendFolder[] }>('/folders?all=1', { signal })
+      .then(({ folders }) => {
+        if (!signal.aborted) setAllFolders(folders.map(mapFolder))
+      })
+      .catch((error) => {
+        if (!signal.aborted) setMessage(error instanceof Error ? error.message : 'Failed to load folders')
+      })
+    return () => controller.abort()
+  }, [foldersRevision])
 
-    if (filtersChanged) {
+  useEffect(() => {
+    if (previousFiltersKey.current !== filtersKey) {
+      previousFiltersKey.current = filtersKey
       setSelectedFileIds(new Set())
       if (page !== 1) {
-        hasLoadedRef.current = false
         setPage(1)
         return
       }
     }
 
-    const shouldLoadFolders = !hasLoadedRef.current || filtersChanged
-    hasLoadedRef.current = true
-
-    const request = shouldLoadFolders ? loadAll(page) : loadFiles(page)
-    request.catch((error) => setMessage(error instanceof Error ? error.message : 'Failed to load files'))
-  }, [filtersKey, page])
+    const controller = new AbortController()
+    const { signal } = controller
+    const params = new URLSearchParams()
+    if (activeFolderId) params.set('folderId', activeFolderId)
+    if (searchQuery) params.set('q', searchQuery)
+    for (const key of ['kind', 'accountId', 'minSize', 'maxSize', 'startDate', 'endDate']) {
+      const value = searchParams.get(key)
+      if (value) params.set(key, value)
+    }
+    params.set('page', String(page))
+    params.set('pageSize', String(FILE_PAGE_SIZE))
+    setFilesLoading(true)
+    apiFetch<{ files: BackendFile[]; total?: number; totalPages?: number }>(`/files?${params}`, { signal })
+      .then((data) => {
+        if (signal.aborted) return
+        const totalPages = Math.max(1, data.totalPages ?? Math.ceil(data.files.length / FILE_PAGE_SIZE))
+        if (page > totalPages) {
+          setPage(totalPages)
+          return
+        }
+        // Legacy APIs return the entire library. Only format the visible rows.
+        const start = (page - 1) * FILE_PAGE_SIZE
+        const visible = data.totalPages === undefined ? data.files.slice(start, start + FILE_PAGE_SIZE) : data.files
+        setFiles(visible.map(mapFile))
+        // Uploads can push previously selected rows off the current page.
+        setSelectedFileIds((selected) => {
+          if (!selected.size) return selected
+          const retained = visible.filter((file) => selected.has(file.id)).map((file) => file.id)
+          return retained.length === selected.size ? selected : new Set(retained)
+        })
+        setTotalFiles(data.total ?? data.files.length)
+        setTotalPages(totalPages)
+      })
+      .catch((error) => {
+        if (!signal.aborted) setMessage(error instanceof Error ? error.message : 'Failed to load files')
+      })
+      .finally(() => {
+        if (!signal.aborted) setFilesLoading(false)
+      })
+    return () => controller.abort()
+  }, [filtersKey, page, filesRevision])
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -313,17 +286,13 @@ export function AllFilesPage() {
     }
   }, [previewOpen, activeFile?.mimeType, previewUrl])
 
-  function reportRefreshError(error: unknown) {
-    setMessage(error instanceof Error ? error.message : 'Changes saved, but the list could not be refreshed.')
-  }
-
   async function createFolder() {
     await apiFetch('/folders', { method: 'POST', body: JSON.stringify({ name: folderName, color: folderColor, iconUrl: folderIconUrl, parentId: activeFolderId ?? null }) })
     setFolderName('')
     setFolderColor(defaultFolderColor)
     setFolderIconUrl(defaultFolderIconUrl)
     setFolderOpen(false)
-    await loadFolders().catch(reportRefreshError)
+    refreshFolders()
   }
 
   async function uploadFile(event: FormEvent) {
@@ -368,7 +337,8 @@ export function AllFilesPage() {
       const issues = response.results.flatMap((result) => result.uploadIssues ?? [])
       const review = issues.length ? ` Uploads to review (${issues.length}). ${issues[0]}` : ''
       setMessage(`Google Drive synced. ${created} added, ${updated} updated, ${deleted} removed across ${accounts} account${accounts === 1 ? '' : 's'}.${review}`)
-      await loadAll()
+      refreshFiles()
+      refreshFolders()
       window.dispatchEvent(new Event('9drive:storage-changed'))
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Failed to sync Google Drive')
@@ -521,7 +491,7 @@ export function AllFilesPage() {
     if (!activeFile?.id) return
     await apiFetch(`/files/${activeFile.id}`, { method: 'PATCH', body: JSON.stringify({ name: renameValue }) })
     setRenameOpen(false)
-    await loadFiles().catch(reportRefreshError)
+    refreshFiles()
   }
 
   async function moveFile() {
@@ -532,7 +502,7 @@ export function AllFilesPage() {
     setMoveOpen(false)
     setSelectedFolderId('')
     clearSelection()
-    await loadFiles().catch(reportRefreshError)
+    refreshFiles()
   }
 
   async function deleteFile() {
@@ -542,7 +512,7 @@ export function AllFilesPage() {
     else return
     setDeleteOpen(false)
     clearSelection()
-    await loadFiles().catch(reportRefreshError)
+    refreshFiles()
     window.dispatchEvent(new Event('9drive:storage-changed'))
   }
 
@@ -627,14 +597,16 @@ export function AllFilesPage() {
     if (!activeFolderForMenu?.id) return
     await apiFetch(`/folders/${activeFolderForMenu.id}`, { method: 'PATCH', body: JSON.stringify({ name: folderRenameValue, color: folderRenameColor, iconUrl: folderRenameIconUrl }) })
     setFolderRenameOpen(false)
-    await loadFolders().catch(reportRefreshError)
+    refreshFolders()
+    if (!activeFolderId) refreshFiles()
   }
 
   async function deleteFolder() {
     if (!activeFolderForMenu?.id) return
     await apiFetch(`/folders/${activeFolderForMenu.id}`, { method: 'DELETE' })
     setFolderDeleteOpen(false)
-    await loadFolders().catch(reportRefreshError)
+    refreshFolders()
+    if (!activeFolderId) refreshFiles()
   }
 
   function cutSelectedFolder(folder: FolderItem | null) {
@@ -650,7 +622,7 @@ export function AllFilesPage() {
     setMessage(`Folder "${cutFolder.name}" moved.`)
     setCutFolder(null)
     setEmptyContextMenu({ x: 0, y: 0, open: false })
-    await loadFolders()
+    refreshFolders()
   }
 
   function closePreview() {
@@ -662,15 +634,12 @@ export function AllFilesPage() {
 
   useEffect(() => {
     function handleUploadCompleted() {
-      if (page !== 1) {
-        setPage(1)
-        return
-      }
-      loadFiles(1).catch(() => undefined)
+      setPage(1)
+      refreshFiles()
     }
     window.addEventListener('9drive:upload-completed', handleUploadCompleted)
     return () => window.removeEventListener('9drive:upload-completed', handleUploadCompleted)
-  }, [filtersKey, page])
+  }, [])
 
   useEffect(() => {
     const sizeLabels: FolderSizeScale[] = ['xs', 'sm', 'md', 'lg']
@@ -710,25 +679,17 @@ export function AllFilesPage() {
         </Button>
       </div>
     )
-  }, [syncingDrive, folderSizeScale, filtersKey, page])
+    return () => setHeaderActions(null)
+  }, [syncingDrive, folderSizeScale, setHeaderActions])
 
-
-  const recentFolders = folders.slice(0, 4)
-  const moreFolders = folders.slice(4)
-  const activeFolder = allFolders.find((folder) => folder.id === activeFolderId)
-  const folderBreadcrumbs = (() => {
-    if (!activeFolder) return []
-    const foldersById = new Map(allFolders.map((folder) => [folder.id, folder]))
-    const path: FolderItem[] = []
-    const visited = new Set<string>()
-    let current: FolderItem | undefined = activeFolder
-    while (current?.id && !visited.has(current.id)) {
-      path.unshift(current)
-      visited.add(current.id)
-      current = current.parentId ? foldersById.get(current.parentId) : undefined
-    }
-    return path
-  })()
+  const folderIndex = useMemo(() => indexFolders(allFolders), [allFolders])
+  const { activeFolder, folders, breadcrumbs: folderBreadcrumbs, recentFolders, moreFolders } = useMemo(
+    () => folderView(folderIndex, activeFolderId), [folderIndex, activeFolderId],
+  )
+  const showFolderOptions = moveOpen || (uploadOpen && !activeFolder)
+  const folderOptions = useMemo(() => showFolderOptions
+    ? allFolders.map((folder) => <option key={folder.id} value={folder.id}>{folder.name}</option>)
+    : null, [allFolders, showFolderOptions])
   const allVisibleSelected = files.length > 0 && files.every((file) => file.id && selectedFileIds.has(file.id))
   const activePreviewKind = getPreviewKind(activeFile?.mimeType)
 
@@ -818,7 +779,7 @@ export function AllFilesPage() {
               ))}
             </select>
           </label>
-          {activeFolder ? <p className="rounded-xl bg-slate-50 p-3 text-sm text-slate-600">Uploading to: <b>{activeFolder.name}</b></p> : <label className="grid gap-2 text-sm font-semibold">Virtual Folder<select className="h-11 rounded-xl border border-slate-200 px-3 text-sm bg-white" value={selectedFolderId} onChange={(event) => setSelectedFolderId(event.target.value)}><option value="">No folder</option>{allFolders.map((folder) => <option key={folder.id} value={folder.id}>{folder.name}</option>)}</select></label>}
+          {activeFolder ? <p className="rounded-xl bg-slate-50 p-3 text-sm text-slate-600">Uploading to: <b>{activeFolder.name}</b></p> : <label className="grid gap-2 text-sm font-semibold">Virtual Folder<select className="h-11 rounded-xl border border-slate-200 px-3 text-sm bg-white" value={selectedFolderId} onChange={(event) => setSelectedFolderId(event.target.value)}><option value="">No folder</option>{folderOptions}</select></label>}
           {selectedFiles.length > 0 ? <div className="grid max-h-56 gap-2 overflow-y-auto rounded-xl bg-slate-50 p-3 text-sm text-slate-600"><div className="flex items-center justify-between gap-3"><span className="font-bold text-slate-950">{selectedFiles.length} selected</span><span className="shrink-0">{formatBytes(selectedFiles.reduce((total, file) => total + file.size, 0))}</span></div>{selectedFiles.map((file, index) => <div key={`${file.name}-${file.size}-${index}`} className="flex min-w-0 items-center justify-between gap-3 rounded-lg bg-white px-3 py-2"><span className="min-w-0 flex-1 truncate" title={file.name}>{file.name}</span><span className="shrink-0 text-xs text-slate-500">{formatBytes(file.size)}</span><button type="button" className="shrink-0 text-slate-500 hover:text-red-600 dark:hover:text-red-400" onClick={() => removeUploadFile(index)} aria-label={`Remove ${file.name}`}><X className="h-4 w-4" /></button></div>)}</div> : null}
           <div className="grid gap-3 sm:flex sm:justify-end"><Button type="button" variant="outline" onClick={() => setUploadOpen(false)}>Cancel</Button><Button loading={loading} disabled={selectedFiles.length === 0}>{loading ? 'Uploading...' : `Upload${selectedFiles.length > 1 ? ` ${selectedFiles.length} files` : ''}`}</Button></div>
         </form>
@@ -834,7 +795,7 @@ export function AllFilesPage() {
       </ActionModal>
       <ActionModal open={moveOpen} title="Move to Folder" description={selectedFileIds.size > 0 ? `Move ${selectedFileIds.size} files` : activeFile?.name ?? ''} onClose={() => setMoveOpen(false)}
         onSubmit={moveFile} submitLabel="Move">
-          <select className="h-11 rounded-xl border border-slate-200 px-3 text-sm" value={selectedFolderId} onChange={(event) => setSelectedFolderId(event.target.value)}><option value="">No folder</option>{allFolders.map((folder) => <option key={folder.id} value={folder.id}>{folder.name}</option>)}</select>
+          <select className="h-11 rounded-xl border border-slate-200 px-3 text-sm" value={selectedFolderId} onChange={(event) => setSelectedFolderId(event.target.value)}><option value="">No folder</option>{folderOptions}</select>
       </ActionModal>
       <ActionModal open={deleteOpen} title={selectedFileIds.size > 0 ? 'Delete Files' : 'Delete File'} description={selectedFileIds.size > 0 ? `Delete ${selectedFileIds.size} files from Google Drive?` : `Delete ${activeFile?.name ?? 'file'} from Google Drive?`} onClose={() => setDeleteOpen(false)}
         onSubmit={deleteFile} submitLabel="Delete" danger />

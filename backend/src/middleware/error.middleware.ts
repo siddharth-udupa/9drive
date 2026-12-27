@@ -8,6 +8,7 @@ import {
 } from '@prisma/client/runtime/library'
 import { ZodError } from 'zod'
 import { GoogleReconnectError } from '../modules/google/google-reconnect.js'
+import { transientDatabaseCode } from '../utils/database-errors.js'
 
 const MODEL_LABELS: Record<string, string> = {
   User: 'user',
@@ -51,8 +52,14 @@ export function errorMiddleware(error: unknown, _req: Request, res: Response, ne
 
   if (error instanceof PrismaClientKnownRequestError) {
     const model = labelForModel(error.meta?.modelName)
+    if (transientDatabaseCode(error)) {
+      console.warn('[database] Temporary database failure', { code: error.code, model })
+      return send(res, 503, 'DATABASE_UNAVAILABLE', 'The database is temporarily busy. Please try again shortly.')
+    }
 
     switch (error.code) {
+      case 'P2000':
+        return send(res, 400, 'VALUE_TOO_LONG', 'A value exceeds the maximum length for this record.')
       case 'P2025':
         return send(res, 404, 'NOT_FOUND', `The requested ${model} was not found.`)
       case 'P2002': {
@@ -70,6 +77,7 @@ export function errorMiddleware(error: unknown, _req: Request, res: Response, ne
       case 'P2022':
         return send(res, 500, 'DATABASE_SCHEMA_ERROR', 'Database schema is out of date.')
       default:
+        console.error('[database] Operation failed', { code: error.code, model })
         return send(res, 400, 'DATABASE_ERROR', 'A database operation could not be completed.')
     }
   }

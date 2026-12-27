@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { google } from 'googleapis'
+import { OAuth2Client } from 'google-auth-library'
 import type { ConnectedAccount, Prisma } from '@prisma/client'
 import { googleReconnectCode } from '../src/modules/google/google-reconnect.js'
 
@@ -30,7 +30,7 @@ test('a rejected Google refresh marks only that grant and survives quota and bro
     },
   })
   let reason = 'temporarily_unavailable'
-  const refresh = t.mock.method(google.auth.OAuth2.prototype as unknown as { refreshTokenNoCache: () => Promise<never> }, 'refreshTokenNoCache', async () => {
+  const refresh = t.mock.method(OAuth2Client.prototype as unknown as { refreshTokenNoCache: () => Promise<never> }, 'refreshTokenNoCache', async () => {
     throw { response: { status: 400, data: { error: reason } } }
   })
   await assert.rejects(browserGoogleClient(drive), { code: 'UPLOAD_PROVIDER_UNAVAILABLE' })
@@ -52,7 +52,7 @@ test('a rejected Google refresh marks only that grant and survives quota and bro
   const db = {
     connectedAccount: { findMany: async () => accounts },
     uploadSession: { groupBy: async () => [] },
-    uploadRoutingPolicy: { upsert: async () => ({ mode: 'most_available' }) },
+    uploadRoutingPolicy: { findUnique: async () => ({ mode: 'most_available' }) },
   } as unknown as Prisma.TransactionClient
   await assert.rejects(selectUploadAccount(db, 'user', 10n), { code: googleReconnectCode })
   accounts.push({ ...drive, id: 'healthy', lastError: null })

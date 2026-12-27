@@ -10,7 +10,7 @@ const vite = await createServer({
   resolve: { alias: { '@': fileURLToPath(new URL('../src', import.meta.url)) } },
   server: { middlewareMode: true, hmr: false, watch: null, ws: false },
 })
-const { createUploadQueue, DirectChunkSizer, transferBrowserUpload } = await vite.ssrLoadModule('/src/lib/browser-upload.ts')
+const { cancelBrowserUpload, createUploadQueue, DirectChunkSizer, transferBrowserUpload } = await vite.ssrLoadModule('/src/lib/browser-upload.ts')
 await vite.close()
 
 const mib = 1024 * 1024
@@ -149,4 +149,52 @@ test('permanent errors, exhausted retries and cancellation stop setup', async ()
   globalThis.fetch = async () => { attempts++; controller.abort(); throw new TypeError('Offline') }
   await assert.rejects(transfer(file, controller.signal), { name: 'AbortError' })
   assert.equal(attempts, 5)
+})
+
+test('a database timeout during a relay PUT checks the provider before sending any more bytes', async () => {
+  const requests = mockDrive(() => ({
+    status: 503, responseText: JSON.stringify({ code: 'DATABASE_UNAVAILABLE' }),
+  }))
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    calls.push([url, init.body])
+    if (calls.length === 1) return Response.json({ code: 'DATABASE_ERROR' }, { status: 400 })
+    if (url.endsWith('/reconcile')) return Response.json(completed(4))
+    return Response.json({ ...ready, transport: 'relay' })
+  }
+  const result = await transfer(new File(['data'], 'photo.jpg'))
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(calls[0], calls[1])
+  assert.equal(calls.length, 4)
+  assert.match(calls.at(-1)[0], /\/reconcile$/)
+  assert.equal(requests.length, 1)
+})
+
+test('database recovery is bounded and validation errors stop immediately', async () => {
+  for (const [code, status, expected] of [['DATABASE_UNAVAILABLE', 503, 4], ['VALIDATION_ERROR', 400, 1], ['DATABASE_SCHEMA_ERROR', 500, 1], ['VALUE_TOO_LONG', 400, 1]]) {
+    let attempts = 0
+    globalThis.fetch = async () => {
+      attempts++
+      return Response.json({ code }, { status })
+    }
+    await assert.rejects(transfer(new File(['data'], 'photo.jpg')), { code })
+    assert.equal(attempts, expected)
+  }
+})
+
+test('a failed cancellation retries only the same DELETE and sends no file data', async () => {
+  const requests = mockDrive(() => assert.fail('unexpected file upload'))
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    calls.push([init.method, url])
+    return calls.length === 1
+      ? Response.json({ code: 'DATABASE_UNAVAILABLE' }, { status: 503 })
+      : Response.json({ ...ready, status: 'canceled' })
+  }
+  const result = await cancelBrowserUpload({ sessionId: 'session' }, new AbortController().signal)
+  assert.equal(result.status, 'canceled')
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0][0], 'DELETE')
+  assert.deepEqual(calls[0], calls[1])
+  assert.equal(requests.length, 0)
 })
