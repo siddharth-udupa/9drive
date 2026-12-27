@@ -7,6 +7,7 @@ import { requireAuth, type AuthRequest } from '../../middleware/auth.middleware.
 import { prisma } from '../../config/prisma.js'
 import { decryptText, encryptText } from '../../utils/crypto.js'
 import { env } from '../../config/env.js'
+import { googleRedirectUriFromRequest, isLoopbackUrl, resolveGoogleRedirectUri } from '../google/google.service.js'
 
 export const systemRouter = Router()
 systemRouter.use(requireAuth)
@@ -115,7 +116,7 @@ systemRouter.get('/google-config', async (req, res, next) => {
       orderBy: { createdAt: 'desc' }
     })
 
-    const defaultRedirect = `${req.protocol}://${req.get('host')}/connected-accounts/google/callback`
+    const defaultRedirect = googleRedirectUriFromRequest(req) ?? `${req.protocol}://${req.get('host')}/connected-accounts/google/callback`
 
     if (!config) {
       return res.json({
@@ -134,7 +135,7 @@ systemRouter.get('/google-config', async (req, res, next) => {
     return res.json({
       exists: true,
       clientId,
-      redirectUri: config.redirectUri,
+      redirectUri: resolveGoogleRedirectUri(config, defaultRedirect),
       hasSecret: !!config.clientSecretEncrypted,
       defaultRedirectUri: defaultRedirect
     })
@@ -151,8 +152,12 @@ systemRouter.post('/google-config', async (req, res, next) => {
       redirectUri: z.url({ protocol: /^https?$/ }).optional(),
     }).parse(req.body)
 
-    const defaultRedirect = `${req.protocol}://${req.get('host')}/connected-accounts/google/callback`
-    const finalRedirectUri = redirectUri || defaultRedirect
+    const defaultRedirect = googleRedirectUriFromRequest(req) ?? `${req.protocol}://${req.get('host')}/connected-accounts/google/callback`
+    // The settings form re-submits the previously stored value; never persist
+    // a stale loopback redirect URI over a public deployment host.
+    const finalRedirectUri = redirectUri && !(isLoopbackUrl(redirectUri) && !isLoopbackUrl(defaultRedirect))
+      ? redirectUri
+      : defaultRedirect
 
     const scopes = [
       'https://www.googleapis.com/auth/drive',

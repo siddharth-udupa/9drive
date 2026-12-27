@@ -1,6 +1,7 @@
 import { OAuth2Client } from 'google-auth-library'
 import { google, type drive_v3 } from './google-client.js'
 import type { ConnectedAccount, ProviderConfig } from '@prisma/client'
+import { env } from '../../config/env.js'
 import { prisma } from '../../config/prisma.js'
 import { decryptText, encryptText } from '../../utils/crypto.js'
 import { coalesceQuotaRefresh } from '../storage/quota-refresh.js'
@@ -9,10 +10,37 @@ import { GoogleReconnectError, googleReconnectCode, needsGoogleReconnect } from 
 const googleDriveFolderMimeType = 'application/vnd.google-apps.folder'
 const appFolderName = '9drive'
 
+export function isLoopbackUrl(value: string) {
+  try {
+    return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(new URL(value).hostname)
+  } catch {
+    return false
+  }
+}
+
+export function googleRedirectUriFromRequest(req: { protocol: string; get: (name: string) => string | undefined }) {
+  const host = req.get('host')
+  return host ? `${req.protocol}://${host}/connected-accounts/google/callback` : undefined
+}
+
+// The stored redirectUri is frozen at seed/config-save time and defaults to
+// localhost, so it can go stale after deployment. Prefer an explicit env
+// override, then heal a loopback stored value from a public request host.
+// A loopback env value (e.g. the docker-compose default) never wins over a
+// public request host either.
+export function resolveGoogleRedirectUri(config: { redirectUri: string }, requestRedirectUri?: string) {
+  const publicRequestUri = requestRedirectUri && !isLoopbackUrl(requestRedirectUri) ? requestRedirectUri : undefined
+  if (env.GOOGLE_REDIRECT_URI && !(publicRequestUri && isLoopbackUrl(env.GOOGLE_REDIRECT_URI))) {
+    return env.GOOGLE_REDIRECT_URI
+  }
+  if (publicRequestUri && isLoopbackUrl(config.redirectUri)) return publicRequestUri
+  return config.redirectUri
+}
+
 // Google also refreshes credentials automatically during Drive API calls.
 class DriveOAuthClient extends OAuth2Client {
-  constructor(config: ProviderConfig, private readonly account?: ConnectedAccount) {
-    super(decryptText(config.clientIdEncrypted), decryptText(config.clientSecretEncrypted), config.redirectUri)
+  constructor(config: ProviderConfig, private readonly account?: ConnectedAccount, redirectUri?: string) {
+    super(decryptText(config.clientIdEncrypted), decryptText(config.clientSecretEncrypted), redirectUri ?? resolveGoogleRedirectUri(config))
   }
 
   protected override async refreshTokenNoCache(token?: string | null) {
@@ -33,8 +61,8 @@ class DriveOAuthClient extends OAuth2Client {
   }
 }
 
-export function createOAuthClient(config: ProviderConfig) {
-  return new DriveOAuthClient(config)
+export function createOAuthClient(config: ProviderConfig, requestRedirectUri?: string) {
+  return new DriveOAuthClient(config, undefined, resolveGoogleRedirectUri(config, requestRedirectUri))
 }
 
 export async function getAuthedGoogleClient(account: ConnectedAccount) {

@@ -15,13 +15,13 @@ const codeSchema = z.string().min(1).max(2048)
 const responseSchema = z.object({ state: stateSchema, code: codeSchema })
 export const oauthCompletionSchema = responseSchema.extend({ verifier: oauthChallengeSchema })
 
-export async function startGoogleOAuth(config: ProviderConfig, challenge: string, userId?: string) {
+export async function startGoogleOAuth(config: ProviderConfig, challenge: string, userId?: string, requestRedirectUri?: string) {
   const state = randomToken()
   await prisma.oauthState.create({ data: {
     userId, providerConfigId: config.id, flow: userId ? 'connect' : 'login',
     stateHash: hashToken(`${state}.${challenge}`), expiresAt: new Date(Date.now() + 10 * 60_000),
   } })
-  const url = createOAuthClient(config).generateAuthUrl({
+  const url = createOAuthClient(config, requestRedirectUri).generateAuthUrl({
     access_type: 'offline', prompt: 'consent', include_granted_scopes: true,
     scope: config.scopes as string[], state,
     code_challenge: Buffer.from(challenge, 'hex').toString('base64url'),
@@ -44,7 +44,7 @@ export function googleOAuthCallback(req: Request, res: Response) {
   return res.redirect(target.toString())
 }
 
-export async function completeGoogleOAuth(input: z.infer<typeof oauthCompletionSchema>, userId: string | null) {
+export async function completeGoogleOAuth(input: z.infer<typeof oauthCompletionSchema>, userId: string | null, requestRedirectUri?: string) {
   const where = {
     stateHash: hashToken(`${input.state}.${hashToken(input.verifier)}`),
     flow: userId ? 'connect' : 'login', userId, usedAt: null, expiresAt: { gt: new Date() },
@@ -53,7 +53,7 @@ export async function completeGoogleOAuth(input: z.infer<typeof oauthCompletionS
   const state = await prisma.oauthState.findFirst({ where, include: { providerConfig: true } })
   if (!state || (await prisma.oauthState.updateMany({ where: { ...where, id: state.id }, data: { usedAt: new Date() } })).count !== 1) return null
 
-  const client = createOAuthClient(state.providerConfig)
+  const client = createOAuthClient(state.providerConfig, requestRedirectUri)
   const { tokens } = await client.getToken({ code: input.code, codeVerifier: input.verifier })
   if (!tokens.access_token) return null
   client.setCredentials(tokens)

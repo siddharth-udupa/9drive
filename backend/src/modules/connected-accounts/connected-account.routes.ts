@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { prisma } from '../../config/prisma.js'
 import { requireAuth, type AuthRequest } from '../../middleware/auth.middleware.js'
 import { encryptText } from '../../utils/crypto.js'
-import { getAuthedGoogleClient, syncGoogleQuota } from '../google/google.service.js'
+import { getAuthedGoogleClient, googleRedirectUriFromRequest, syncGoogleQuota } from '../google/google.service.js'
 import { needsGoogleReconnect } from '../google/google-reconnect.js'
 import { completeGoogleOAuth, googleOAuthCallback, oauthChallengeSchema, oauthCompletionSchema, startGoogleOAuth } from '../google/google-oauth-flow.js'
 import { readS3Quota, saveS3Quota, syncS3Quota, testS3Connection, validateS3Address } from '../s3/s3.service.js'
@@ -72,7 +72,7 @@ async function createGoogleConnectUrl(req: AuthRequest) {
   const config = query.providerConfigId
     ? await prisma.providerConfig.findFirstOrThrow({ where: { id: query.providerConfigId, OR: [{ userId }, { userId: null }], provider: 'google_drive', status: 'active' } })
     : await prisma.providerConfig.findFirstOrThrow({ where: { userId: null, provider: 'google_drive', status: 'active' }, orderBy: { createdAt: 'desc' } })
-  return startGoogleOAuth(config, query.challenge, userId)
+  return startGoogleOAuth(config, query.challenge, userId, googleRedirectUriFromRequest(req))
 }
 
 connectedAccountRouter.post('/s3', requireAuth, async (req: AuthRequest, res, next) => {
@@ -144,7 +144,7 @@ connectedAccountRouter.post('/google/complete', requireAuth, async (req: AuthReq
   try {
     const userId = req.user!.id
     const input = oauthCompletionSchema.parse(req.body)
-    const google = await completeGoogleOAuth(input, userId).catch(() => null)
+    const google = await completeGoogleOAuth(input, userId, googleRedirectUriFromRequest(req)).catch(() => null)
     if (!google) return res.status(400).json({ code: 'GOOGLE_OAUTH_FAILED', message: 'Google authorization expired or failed. Start again.' })
     const { connection, providerAccountId } = google
     const identity = { userId, provider: 'google_drive', providerAccountId }

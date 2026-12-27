@@ -7,7 +7,7 @@ import { hashPassword, verifyPassword } from '../../utils/password.js'
 import { hashToken, randomToken } from '../../utils/crypto.js'
 import { normalizeEmail } from '../../utils/email.js'
 import { signAccessToken } from '../../utils/jwt.js'
-import { syncGoogleQuota } from '../google/google.service.js'
+import { googleRedirectUriFromRequest, syncGoogleQuota } from '../google/google.service.js'
 import { needsGoogleReconnect } from '../google/google-reconnect.js'
 import { completeGoogleOAuth, googleOAuthCallback, oauthChallengeSchema, oauthCompletionSchema, startGoogleOAuth } from '../google/google-oauth-flow.js'
 
@@ -74,7 +74,7 @@ authRouter.get('/google/url', async (req, res, next) => {
     const challenge = oauthChallengeSchema.parse(req.query.challenge)
     const config = await prisma.providerConfig.findFirstOrThrow({ where: { userId: null, provider: 'google_drive', status: 'active' }, orderBy: { createdAt: 'desc' } })
     res.setHeader('Cache-Control', 'no-store')
-    return res.json(await startGoogleOAuth(config, challenge))
+    return res.json(await startGoogleOAuth(config, challenge, undefined, googleRedirectUriFromRequest(req)))
   } catch (error) {
     return next(error)
   }
@@ -85,7 +85,7 @@ authRouter.get('/google/callback', googleOAuthCallback)
 authRouter.post('/google/complete', async (req, res, next) => {
   try {
     const input = oauthCompletionSchema.parse(req.body)
-    const google = await completeGoogleOAuth(input, null).catch(() => null)
+    const google = await completeGoogleOAuth(input, null, googleRedirectUriFromRequest(req)).catch(() => null)
     if (!google) return res.status(400).json({ code: 'GOOGLE_LOGIN_FAILED', message: 'Google sign-in expired or failed. Start again.' })
     const { connection, providerAccountId } = google
     const accountFilter = { provider: 'google_drive', providerAccountId }

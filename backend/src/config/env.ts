@@ -15,6 +15,7 @@ const envSchema = z.object({
   REFRESH_TOKEN_TTL_DAYS: z.coerce.number().default(30),
   MAX_UPLOAD_BYTES: z.coerce.number().int().nonnegative().default(5 * 1024 * 1024 * 1024),
   GOOGLE_DIRECT_UPLOADS: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
+  GOOGLE_REDIRECT_URI: z.preprocess((value) => typeof value === 'string' && value.trim() === '' ? undefined : value, z.string().trim().url().optional()),
   RECAPTCHA_SECRET_KEY: z.string().optional(),
 })
 
